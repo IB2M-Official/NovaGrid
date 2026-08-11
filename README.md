@@ -127,4 +127,4 @@ class MyApplication : Application() {
 This project is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**. 
 
 ### Commercial Dual-License
-Because of the AGPL-3.0 license restrictions, any modifications, integrations, or server SaaS usage of this project requires open-sourcing the parent system code. For companies wishing to incorporate NovaGrid code into closed-source commercial platforms, private licensing is available. Please reach out to `licensing@novagrid.network` for pricing and terms.
+Because of the AGPL-3.0 license restrictions, any modifications, integrations, or server SaaS usage of this project requires open-sourcing the parent system code. For companies wishing to incorporate NovaGrid code into closed-source commercial platforms, private licensing is available. Please reach out to `ib2m.morel@gmail.com` for pricing and terms.
