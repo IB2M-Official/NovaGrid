@@ -1,0 +1,36 @@
+apply plugin: 'maven-publish'
+
+afterEvaluate {
+    publishing {
+        publications {
+            release(MavenPublication) {
+                from components.release
+
+                groupId = 'com.github.novagrid'
+                artifactId = 'novagrid-sdk'
+                version = '1.5.0'
+
+                pom {
+                    name = 'NovaGrid Android Compute SDK'
+                    description = 'Decentralized Edge Compute Network Library for Android Applications'
+                    url = 'https://github.com/novagrid/novagrid-compute'
+
+                    licenses {
+                        license {
+                            name = 'GNU Affero General Public License v3.0'
+                            url = 'https://www.gnu.org/licenses/agpl-3.0.html'
+                        }
+                    }
+
+                    developers {
+                        developer {
+                            id = 'novagrid-core'
+                            name = 'NovaGrid Engineering Team'
+                            email = 'dev@novagrid.network'
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

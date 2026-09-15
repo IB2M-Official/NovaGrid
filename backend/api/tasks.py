@@ -1,147 +1,134 @@
 """
-NovaGrid — Task Endpoints
-=========================
-Handles the two core SDK↔Server interactions:
-
-  POST /tasks/request  — An Android device asks for a task to execute.
-  POST /tasks/submit   — An Android device returns a completed result.
-
-Also exposes B2B endpoints:
-
-  POST /tasks/dispatch — A B2B client submits a large workload.
-  GET  /tasks/{task_id} — Query task status.
+NovaGrid — Tasks Endpoints (B2B Engine)
+=======================================
+Enforces B2B authentication via X-API-Key, dynamic timeout calculations:
+  T_timeout = alpha * T_est + beta * (S_payload / BW_min) + Delta_clock
+and real-time task tracking under /tasks/status/{task_id}.
 """
 
+import json
 import logging
-from uuid import UUID
+from uuid import UUID, uuid4
+from datetime import datetime, timezone
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
-
+from api.auth import verify_b2b_api_key
 from core.dispatcher import Dispatcher
 from core.schemas import (
-    TaskRequestPayload,
-    TaskSubmitPayload,
-    WorkloadDispatchPayload,
-    TaskResponse,
-    WorkloadDispatchResponse,
+    WorkloadSubmitPayload,
+    WorkloadSubmitResponse,
+    TaskType,
+    TaskStatus,
 )
 from infrastructure.db import get_db
-from sqlalchemy.ext.asyncio import AsyncSession
+from infrastructure.models import TaskModel, BatchModel
+from infrastructure.redis_client import get_redis_pool
 
 logger = logging.getLogger("novagrid.api.tasks")
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(verify_b2b_api_key)])
 
+BW_MIN_BYTES_PER_SEC = 250 * 1024  # 250 KB/s
+DELTA_CLOCK_SEC = 5.0              # Clock skew margin
 
-def get_dispatcher(request: Request) -> Dispatcher:
-    """Inject a Dispatcher bound to the shared Redis pool."""
-    return Dispatcher(redis=request.app.state.redis)
-
-
-# ---------------------------------------------------------------------------
-# SDK-facing endpoints
-# ---------------------------------------------------------------------------
-
-@router.post(
-    "/request",
-    response_model=TaskResponse,
-    summary="SDK: Request a task to execute",
-    description=(
-        "Called by the Android SDK when the device passes all hardware checks "
-        "(Wi-Fi, battery). Returns the next available task from the Redis queue "
-        "or 204 if the queue is empty."
-    ),
-)
-async def request_task(
-    payload: TaskRequestPayload,
-    dispatcher: Dispatcher = Depends(get_dispatcher),
-    db: AsyncSession = Depends(get_db),
-):
-    task = await dispatcher.assign_task(device_id=payload.device_id, db=db)
-    if task is None:
-        raise HTTPException(
-            status_code=status.HTTP_204_NO_CONTENT,
-            detail="No tasks available at this time.",
-        )
-    logger.info("Task %s assigned to device %s", task.task_id, payload.device_id)
-    return task
-
+def calculate_formal_timeout(task_type: TaskType, estimated_seconds: float, payload_bytes: int) -> int:
+    """
+    Computes dynamic timeout via:
+    T_timeout = alpha * T_est + beta * (S_payload / BW_min) + Delta_clock
+    """
+    alpha = 4.0 if task_type in [TaskType.TYPE_SCRAPING, TaskType.TYPE_ML_INFERENCE] else 2.0
+    beta = 1.5  # Transport safety factor
+    transfer_latency = beta * (payload_bytes / BW_MIN_BYTES_PER_SEC)
+    raw_timeout = (alpha * estimated_seconds) + transfer_latency + DELTA_CLOCK_SEC
+    return max(20, min(int(raw_timeout), 600))
 
 @router.post(
     "/submit",
-    status_code=status.HTTP_200_OK,
-    summary="SDK: Submit a completed task result",
-    description=(
-        "Called by the Android SDK after a task finishes. Validates the submission "
-        "against the task record, persists the result, and marks the task COMPLETED."
-    ),
-)
-async def submit_task(
-    payload: TaskSubmitPayload,
-    dispatcher: Dispatcher = Depends(get_dispatcher),
-    db: AsyncSession = Depends(get_db),
-):
-    success = await dispatcher.receive_result(payload=payload, db=db)
-    if not success:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Task not found, already completed, or timed out.",
-        )
-    logger.info("Result received for task %s", payload.task_id)
-    return {"status": "accepted", "task_id": str(payload.task_id)}
-
-
-# ---------------------------------------------------------------------------
-# B2B-facing endpoints
-# ---------------------------------------------------------------------------
-
-@router.post(
-    "/dispatch",
-    response_model=WorkloadDispatchResponse,
+    response_model=WorkloadSubmitResponse,
     status_code=status.HTTP_202_ACCEPTED,
-    summary="B2B: Dispatch a large workload",
-    description=(
-        "Accepts a B2B workload, slices it into micro-tasks, and enqueues "
-        "them in Redis for distribution to the device fleet."
-    ),
+    summary="Submit B2B Workload (Requires X-API-Key)"
 )
-async def dispatch_workload(
-    payload: WorkloadDispatchPayload,
-    dispatcher: Dispatcher = Depends(get_dispatcher),
+async def submit_workload(
+    payload: WorkloadSubmitPayload,
     db: AsyncSession = Depends(get_db),
 ):
-    batch = await dispatcher.ingest_workload(payload=payload, db=db)
-    logger.info(
-        "Workload ingested: %d tasks created for client %s",
-        batch.task_count,
-        payload.client_id,
+    redis = await get_redis_pool()
+    dispatcher = Dispatcher(redis=redis)
+    
+    batch_id = uuid4()
+    batch = BatchModel(
+        batch_id=batch_id,
+        client_id=payload.client_id,
+        workload_name=payload.workload_name,
+        total_tasks=len(payload.items),
+        callback_url=payload.callback_url,
     )
-    return batch
+    db.add(batch)
 
+    task_ids = []
+    total_est = 0
+
+    for item in payload.items:
+        t_id = uuid4()
+        payload_serialized = item.payload.model_dump_json()
+        payload_size = len(payload_serialized.encode("utf-8"))
+
+        timeout_sec = calculate_formal_timeout(
+            task_type=item.task_type,
+            estimated_seconds=item.estimated_seconds,
+            payload_bytes=payload_size
+        )
+        total_est += item.estimated_seconds
+
+        task = TaskModel(
+            task_id=t_id,
+            batch_id=batch_id,
+            task_type=item.task_type.value,
+            payload_json=payload_serialized,
+            estimated_seconds=item.estimated_seconds,
+            timeout_seconds=timeout_sec,
+            priority=item.priority,
+            status=TaskStatus.PENDING.value,
+        )
+        db.add(task)
+        task_ids.append(str(t_id))
+
+    await db.commit()
+
+    if task_ids:
+        await redis.rpush("novagrid:queue", *task_ids)
+
+    return WorkloadSubmitResponse(
+        batch_id=batch_id,
+        task_count=len(task_ids),
+        task_ids=task_ids,
+        estimated_completion_seconds=total_est * 2,
+    )
 
 @router.get(
-    "/{task_id}",
-    summary="Query task status",
-    description="Returns current status and result (if available) for a given task ID.",
+    "/status/{task_id}",
+    summary="Query Real-Time Task Execution State"
 )
 async def get_task_status(
     task_id: UUID,
     db: AsyncSession = Depends(get_db),
 ):
-    from infrastructure.models import TaskModel
-    from sqlalchemy import select
-
     result = await db.execute(select(TaskModel).where(TaskModel.task_id == task_id))
     task = result.scalar_one_or_none()
-    if task is None:
-        raise HTTPException(status_code=404, detail="Task not found.")
+
+    if not task:
+        raise HTTPException(status_code=404, detail="Task ID not found")
 
     return {
         "task_id": str(task.task_id),
         "status": task.status,
         "task_type": task.task_type,
-        "created_at": task.created_at.isoformat(),
+        "submitted_at": task.created_at.isoformat(),
+        "assigned_at": task.assigned_at.isoformat() if task.assigned_at else None,
         "completed_at": task.completed_at.isoformat() if task.completed_at else None,
-        "result_payload": task.result_payload,
-        "assigned_device": task.assigned_device_id,
-        "retry_count": task.retry_count,
+        "execution_time_ms": task.execution_time_ms,
+        "assigned_worker": task.assigned_device_id,
+        "result": task.result_payload,
+        "error": task.error_message,
     }

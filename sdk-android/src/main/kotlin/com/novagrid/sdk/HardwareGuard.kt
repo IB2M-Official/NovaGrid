@@ -10,68 +10,72 @@ import android.content.IntentFilter
 /**
  * HardwareGuard
  * =============
- * Enforces the hardware pre-conditions required before the NovaGrid SDK
- * may request a task from the server.
+ * Enforces all hardware pre-conditions before the NovaGrid SDK is permitted
+ * to contact the server and request a task.
  *
- * The gate logic (from the specification) is:
+ * Gate logic (specification §4):
+ * ────────────────────────────────────────────────────────────────────────
+ *   isReadyForCompute() == TRUE  iff  ALL of:
+ *     1. Device is connected to Wi-Fi  (cellular / Ethernet NEVER allowed)
+ *     2. Device is charging  OR  battery level >= 70 %
  *
- *   canWork() == TRUE  iff  ALL of the following:
- *     1. Device is connected to Wi-Fi  (zero exceptions — cellular is NEVER allowed)
- *     2. Device is charging            OR  battery level >= 70 %
+ * Thermal safety is enforced at the worker level by setting
+ * [android.os.Process.THREAD_PRIORITY_BACKGROUND] before any CPU-heavy loop.
  *
- * Thermal safety is handled at the WorkManager level (see [NovaWorker]) by running
- * the task thread at [android.os.Process.THREAD_PRIORITY_BACKGROUND].
+ * Usage
+ * ─────
+ *   val guard = HardwareGuard(applicationContext)
+ *   if (guard.isReadyForCompute()) { /* request a task */ }
  *
- * @param context  Application context (used to query system services).
+ * @param context  Application context (used to query system services only).
  */
 class HardwareGuard(private val context: Context) {
 
     // -----------------------------------------------------------------------
-    // Public API
+    // Primary gate
     // -----------------------------------------------------------------------
 
     /**
-     * Master gate — returns `true` only when ALL hardware conditions are met.
+     * Master boolean gate.
      *
-     * Call this before every task request.  If it returns `false`, the SDK
-     * must NOT contact the server and should reschedule via WorkManager
-     * constraints instead.
+     * Returns `true` ONLY IF:
+     *   • Device is connected to a validated Wi-Fi network, AND
+     *   • Device is charging OR battery >= [MINIMUM_BATTERY_PERCENT].
+     *
+     * This is the single call the SDK makes before attempting /workers/get-task.
      */
-    fun canWork(): Boolean {
-        val wifi    = isConnectedToWifi()
-        val energy  = isChargingOrSufficientBattery()
-
-        return wifi && energy
-    }
+    fun isReadyForCompute(): Boolean =
+        isConnectedToWifi() && (isCharging() || getBatteryLevel() >= MINIMUM_BATTERY_PERCENT)
 
     /**
-     * Returns a detailed snapshot of all hardware conditions.
-     * Useful for debugging, telemetry, and unit tests.
+     * Returns a full diagnostic snapshot — useful for telemetry payloads and
+     * unit testing without having to mock every individual method.
      */
     fun snapshot(): HardwareSnapshot {
-        val batteryLevel = getBatteryLevel()
         val charging     = isCharging()
+        val battery      = getBatteryLevel()
         val wifi         = isConnectedToWifi()
-
+        val energyOk     = charging || battery >= MINIMUM_BATTERY_PERCENT
         return HardwareSnapshot(
             isWifi              = wifi,
             isCharging          = charging,
-            batteryLevelPercent = batteryLevel,
-            energyConditionMet  = charging || batteryLevel >= MINIMUM_BATTERY_PERCENT,
-            canWork             = wifi && (charging || batteryLevel >= MINIMUM_BATTERY_PERCENT),
+            batteryLevelPercent = battery,
+            energyConditionMet  = energyOk,
+            isReadyForCompute   = wifi && energyOk,
         )
     }
 
     // -----------------------------------------------------------------------
-    // Condition: Network
+    // Condition 1 — Network
     // -----------------------------------------------------------------------
 
     /**
-     * Returns `true` iff the active network has Wi-Fi transport capability.
+     * Returns `true` iff the active network has Wi-Fi transport and has been
+     * validated by the OS (i.e. it has real Internet connectivity).
      *
-     * Note: [NetworkCapabilities.TRANSPORT_WIFI] covers both standard 802.11
-     * Wi-Fi and Wi-Fi Aware connections.  It does NOT include cellular or
-     * Ethernet, which are explicitly excluded from NovaGrid operation.
+     * [NetworkCapabilities.TRANSPORT_WIFI] covers 802.11 and Wi-Fi Aware.
+     * Cellular ([TRANSPORT_CELLULAR]) and Ethernet ([TRANSPORT_ETHERNET]) are
+     * explicitly NOT accepted per the specification.
      */
     fun isConnectedToWifi(): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE)
@@ -87,35 +91,25 @@ class HardwareGuard(private val context: Context) {
     }
 
     // -----------------------------------------------------------------------
-    // Condition: Energy
+    // Condition 2 — Energy
     // -----------------------------------------------------------------------
 
     /**
-     * Returns `true` if the device is charging OR the battery is >= 70 %.
-     *
-     * Specification logic:
-     *   isCharging() == TRUE
-     *   OR  (!isCharging() AND batteryLevel() >= 70%)
-     *
-     * This simplifies to:  isCharging() || batteryLevel() >= 70
-     */
-    fun isChargingOrSufficientBattery(): Boolean =
-        isCharging() || getBatteryLevel() >= MINIMUM_BATTERY_PERCENT
-
-    /**
-     * Returns `true` when the device is connected to an external power source
-     * (AC charger, USB, or wireless charging pad).
+     * Returns `true` when the device is connected to external power
+     * (AC adapter, USB host, or a wireless charging pad).
      */
     fun isCharging(): Boolean {
-        val intent = getBatteryIntent() ?: return false
-        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        val status = getBatteryIntent()
+            ?.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+            ?: return false
         return status == BatteryManager.BATTERY_STATUS_CHARGING
             || status == BatteryManager.BATTERY_STATUS_FULL
     }
 
     /**
-     * Returns the current battery level as a percentage (0–100).
-     * Returns -1 if the battery information is unavailable.
+     * Returns the current battery level as an integer percentage (0–100).
+     * Returns -1 if the sticky broadcast is unavailable (should not happen
+     * on any real device running Android 5+).
      */
     fun getBatteryLevel(): Int {
         val intent = getBatteryIntent() ?: return -1
@@ -129,11 +123,14 @@ class HardwareGuard(private val context: Context) {
     // Private helpers
     // -----------------------------------------------------------------------
 
-    /** Queries the sticky battery-changed broadcast for current battery state. */
+    /**
+     * Queries the sticky [Intent.ACTION_BATTERY_CHANGED] broadcast.
+     * This broadcast is always available without a registered receiver.
+     */
     private fun getBatteryIntent(): Intent? =
         context.registerReceiver(
             null,
-            IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+            IntentFilter(Intent.ACTION_BATTERY_CHANGED),
         )
 
     // -----------------------------------------------------------------------
@@ -142,31 +139,30 @@ class HardwareGuard(private val context: Context) {
 
     companion object {
         /**
-         * Minimum battery level (%) required when the device is NOT charging.
-         * Below this threshold, the SDK will not request work to protect the
-         * user's day-to-day device experience.
+         * Minimum battery level required when the device is NOT charging.
+         * Spec §4: battery() >= 70 %.
          */
         const val MINIMUM_BATTERY_PERCENT: Int = 70
     }
 }
 
 // ---------------------------------------------------------------------------
-// Data class: Hardware snapshot
+// Data class — Hardware snapshot
 // ---------------------------------------------------------------------------
 
 /**
- * Immutable snapshot of all hardware guard conditions at a given moment.
+ * Immutable snapshot of all hardware guard conditions at a given instant.
  *
- * @property isWifi              True if connected to a validated Wi-Fi network.
- * @property isCharging          True if an external power source is connected.
- * @property batteryLevelPercent Current battery percentage (0–100, or -1 if unknown).
- * @property energyConditionMet  True if charging or battery >= 70 %.
- * @property canWork             True if ALL conditions are satisfied.
+ * @property isWifi              Device is on a validated Wi-Fi network.
+ * @property isCharging          External power source is connected.
+ * @property batteryLevelPercent Current battery % (0–100, or -1 if unknown).
+ * @property energyConditionMet  Charging OR battery >= 70 %.
+ * @property isReadyForCompute   Master gate result — true iff all conditions met.
  */
 data class HardwareSnapshot(
     val isWifi: Boolean,
     val isCharging: Boolean,
     val batteryLevelPercent: Int,
     val energyConditionMet: Boolean,
-    val canWork: Boolean,
+    val isReadyForCompute: Boolean,
 )

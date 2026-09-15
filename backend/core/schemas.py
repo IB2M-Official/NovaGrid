@@ -1,7 +1,13 @@
 """
-NovaGrid — Pydantic Schemas (Request / Response models)
-========================================================
-All data contracts between the SDK, the B2B clients, and the API layer.
+NovaGrid — Pydantic Schemas (Enterprise Specification)
+======================================================
+Updated with new task types:
+  • TYPE_PING
+  • TYPE_SCRAPING
+  • TYPE_MATH
+  • TYPE_ML_INFERENCE
+  • TYPE_IMAGE_PROCESS
+  • TYPE_NETWORK_MAP
 """
 
 from __future__ import annotations
@@ -10,7 +16,7 @@ import enum
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
-from pydantic import BaseModel, Field, HttpUrl
+from pydantic import BaseModel, Field
 
 
 # ---------------------------------------------------------------------------
@@ -18,11 +24,12 @@ from pydantic import BaseModel, Field, HttpUrl
 # ---------------------------------------------------------------------------
 
 class TaskType(str, enum.Enum):
-    PING_STRESS     = "PING_STRESS"
-    SCRAPE_LIGHT    = "SCRAPE_LIGHT"
-    SCRAPE_HEAVY    = "SCRAPE_HEAVY"
-    MATH_HASH       = "MATH_HASH"
-    MATH_MONTECARLO = "MATH_MONTECARLO"
+    TYPE_PING          = "TYPE_PING"
+    TYPE_SCRAPING      = "TYPE_SCRAPING"
+    TYPE_MATH          = "TYPE_MATH"
+    TYPE_ML_INFERENCE  = "TYPE_ML_INFERENCE"
+    TYPE_IMAGE_PROCESS = "TYPE_IMAGE_PROCESS"
+    TYPE_NETWORK_MAP   = "TYPE_NETWORK_MAP"
 
 
 class TaskStatus(str, enum.Enum):
@@ -34,80 +41,84 @@ class TaskStatus(str, enum.Enum):
 
 
 # ---------------------------------------------------------------------------
-# SDK ↔ Server
+# Task Payload Polymorphic Model
 # ---------------------------------------------------------------------------
 
-class TaskRequestPayload(BaseModel):
-    """Sent by the Android SDK to request a new task."""
-    device_id: str = Field(..., description="Unique hardware-derived device identifier.")
-    sdk_version: str = Field("1.0.0", description="SDK version string.")
-    battery_level: int = Field(..., ge=0, le=100, description="Current battery % (0–100).")
-    is_charging: bool = Field(..., description="True if the device is currently charging.")
-    network_type: str = Field("WIFI", description="Active network type (must be WIFI).")
-
-
 class TaskPayload(BaseModel):
-    """Task definition sent from the server to the SDK."""
-    # --- Ping / Stress Test ---
-    target_url: Optional[HttpUrl] = None
-    repeat_count: Optional[int] = Field(None, ge=1, le=1000)
+    # ── TYPE_PING / TYPE_SCRAPING
+    target_url: Optional[str] = Field(None, description="URL to ping or scrape.")
+    repeat_count: Optional[int] = Field(None, ge=1, le=500, description="Repetitions for ping.")
 
-    # --- Scraping ---
-    css_selector: Optional[str] = None
-    capture_screenshot: Optional[bool] = False
+    # ── TYPE_MATH
+    algorithm: Optional[str] = Field(None, description="Hash or math algorithm (e.g. SHA-256).")
+    input_data: Optional[str] = Field(None, description="Input seed string.")
+    target_prefix: Optional[str] = Field(None, description="Prefix to match for hash PoW.")
+    iterations: Optional[int] = Field(None, ge=1, description="Iteration ceiling.")
 
-    # --- Math / Hash ---
-    algorithm: Optional[str] = None          # e.g. "SHA-256"
-    input_data: Optional[str] = None
-    target_prefix: Optional[str] = None      # For brute-force: find hash starting with X
-    iterations: Optional[int] = None         # Monte-Carlo iterations
+    # ── TYPE_ML_INFERENCE
+    vector_a: Optional[List[float]] = Field(None, description="Embedding vector A.")
+    vector_b: Optional[List[float]] = Field(None, description="Embedding vector B.")
 
+    # ── TYPE_IMAGE_PROCESS
+    image_base64: Optional[str] = Field(None, description="Base64-encoded image input.")
+
+    # ── TYPE_NETWORK_MAP
+    target_hosts: Optional[List[str]] = Field(None, description="List of domain names or IPs.")
+
+
+# ---------------------------------------------------------------------------
+# Task Response  (server → SDK)
+# ---------------------------------------------------------------------------
 
 class TaskResponse(BaseModel):
-    """Task assignment returned to the Android SDK."""
     task_id: UUID
     task_type: TaskType
     payload: TaskPayload
-    timeout_seconds: int = Field(..., description="Hard deadline the SDK must respect.")
-    estimated_seconds: int = Field(..., description="Server-estimated execution time.")
+    timeout_seconds: int = Field(..., description="Hard execution deadline calculated dynamically.")
+    estimated_seconds: int = Field(..., description="Server nominal execution time estimate.")
 
 
-class TaskSubmitPayload(BaseModel):
-    """Result submitted by the Android SDK after task completion."""
+# ---------------------------------------------------------------------------
+# B2B: Workload Submission  (POST /tasks/submit)
+# ---------------------------------------------------------------------------
+
+class WorkloadItem(BaseModel):
+    task_type: TaskType
+    payload: TaskPayload
+    estimated_seconds: int = Field(30, ge=1)
+    priority: int = Field(5, ge=1, le=10)
+
+
+class WorkloadSubmitPayload(BaseModel):
+    client_id: str = Field(..., description="Authenticated B2B client identifier.")
+    workload_name: str = Field(..., description="Workload batch descriptor.")
+    items: List[WorkloadItem] = Field(..., min_length=1)
+    callback_url: Optional[str] = Field(None, description="Webhook URL triggered upon batch completion.")
+
+
+class WorkloadSubmitResponse(BaseModel):
+    batch_id: UUID
+    task_count: int
+    task_ids: List[str]
+    estimated_completion_seconds: int
+    message: str = "Workload accepted and enqueued."
+
+
+# ---------------------------------------------------------------------------
+# SDK: Worker Claim & Submission
+# ---------------------------------------------------------------------------
+
+class WorkerClaimPayload(BaseModel):
+    device_id: str
+    sdk_version: str = "1.5.0"
+    battery_level: int = Field(..., ge=0, le=100)
+    is_charging: bool
+
+
+class WorkerSubmitResultPayload(BaseModel):
     task_id: UUID
     device_id: str
     success: bool
     result: Optional[Dict[str, Any]] = None
     error_message: Optional[str] = None
-    execution_time_ms: int = Field(..., ge=0, description="Wall-clock time on device (ms).")
-
-
-# ---------------------------------------------------------------------------
-# B2B Workload Ingestion
-# ---------------------------------------------------------------------------
-
-class WorkloadItem(BaseModel):
-    """A single unit of work within a B2B workload submission."""
-    task_type: TaskType
-    payload: TaskPayload
-    estimated_seconds: int = Field(30, ge=1)
-    priority: int = Field(5, ge=1, le=10, description="1 = highest, 10 = lowest.")
-
-
-class WorkloadDispatchPayload(BaseModel):
-    """Submitted by a B2B client to queue a batch workload."""
-    client_id: str
-    workload_name: str
-    items: List[WorkloadItem] = Field(..., min_length=1)
-    callback_url: Optional[HttpUrl] = Field(
-        None,
-        description="Webhook URL called when all tasks in this batch are completed.",
-    )
-
-
-class WorkloadDispatchResponse(BaseModel):
-    """Returned to the B2B client after workload ingestion."""
-    batch_id: UUID
-    task_count: int
-    estimated_completion_seconds: int
-    message: str = "Workload accepted and enqueued."
+    execution_time_ms: int = Field(..., ge=0)

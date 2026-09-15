@@ -3,19 +3,21 @@ package com.novagrid.sdk
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.util.Base64
 import android.util.Log
 import android.webkit.*
 import kotlinx.coroutines.*
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
-import kotlin.math.*
+import kotlin.math.abs
 import kotlin.random.Random
 
 private const val TAG = "TaskExecutor"
@@ -23,60 +25,86 @@ private const val TAG = "TaskExecutor"
 /**
  * TaskExecutor
  * ============
- * Routes incoming task payloads to the correct handler based on [taskType].
+ * Interprets and executes the three task payload types dispatched by the
+ * NovaGrid server, as defined in the specification §5.
  *
- * Supported task types (from the specification):
+ * Supported task types
+ * ─────────────────────
+ *   TYPE_PING      — Repeated native HTTP GET requests; records latencies &
+ *                    HTTP status codes for each attempt.
  *
- *   PING_STRESS      — Repeated HTTP GET requests; returns latency stats.
- *   SCRAPE_LIGHT     — Native HTTP + CSS selector text extraction.
- *   SCRAPE_HEAVY     — Headless WebView JS execution + optional screenshot.
- *   MATH_HASH        — SHA-256 brute-force / proof-of-work.
- *   MATH_MONTECARLO  — Monte-Carlo numerical integration / π estimation.
+ *   TYPE_SCRAPING  — Downloads the HTML source of a target URL and returns
+ *                    the raw page content.
  *
- * All methods run on the caller's coroutine context (expected to be
- * [Dispatchers.IO]) and use [android.os.Process.THREAD_PRIORITY_BACKGROUND].
+ *   TYPE_MATH      — SHA-256 brute-force proof-of-work: finds an input whose
+ *                    hash starts with the required prefix.
+ *
+ * Thermal safety
+ * ──────────────
+ * All CPU-intensive loops call [Process.setThreadPriority] with
+ * [Process.THREAD_PRIORITY_BACKGROUND] before starting work, so the OS
+ * scheduler will deprioritise the thread relative to foreground processes.
+ *
+ * @param context  Application context (required for WebView-based scraping).
  */
 class TaskExecutor(private val context: Context) {
 
     /**
      * Main dispatch entry point.
      *
-     * @param taskType  String matching a [com.novagrid.sdk.core.schemas.TaskType] value.
+     * Reads [taskType] from the server payload and routes to the correct
+     * handler. Throws [IllegalArgumentException] for unknown types.
+     *
+     * @param taskType  String from the server matching a supported type constant.
      * @param payload   JSONObject with task-specific parameters.
      * @return          JSONObject containing the task result.
      */
     suspend fun execute(taskType: String, payload: JSONObject): JSONObject =
         when (taskType) {
-            "PING_STRESS"     -> executePingStress(payload)
-            "SCRAPE_LIGHT"    -> executeScrapeLight(payload)
-            "SCRAPE_HEAVY"    -> executeScrapeHeavy(payload)
-            "MATH_HASH"       -> executeMathHash(payload)
-            "MATH_MONTECARLO" -> executeMonteCarlo(payload)
+            TYPE_PING     -> executePing(payload)
+            TYPE_SCRAPING -> executeScraping(payload)
+            TYPE_MATH     -> executeMath(payload)
             else -> throw IllegalArgumentException("Unknown task type: $taskType")
         }
 
     // =========================================================================
-    // Task A — Ping & Stress Test
+    // TYPE_PING — HTTP Ping / Stress Test
     // =========================================================================
 
-    private suspend fun executePingStress(payload: JSONObject): JSONObject =
+    /**
+     * Makes [repeat_count] sequential GET requests to [target_url], recording
+     * HTTP status code and round-trip latency for each attempt.
+     *
+     * Expected payload fields:
+     *   target_url    — URL to ping (required)
+     *   repeat_count  — Number of requests (default: 10, max: 500)
+     *
+     * Result keys:
+     *   target_url, repeat_count, success_count, failure_count,
+     *   avg_latency_ms, min_latency_ms, max_latency_ms,
+     *   status_codes[], latencies_ms[]
+     */
+    private suspend fun executePing(payload: JSONObject): JSONObject =
         withContext(Dispatchers.IO) {
+            // Thermal safety — deprioritise this thread
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+
             val targetUrl   = payload.getString("target_url")
             val repeatCount = payload.optInt("repeat_count", 10).coerceIn(1, 500)
 
-            val latencies = mutableListOf<Long>()
+            val latencies   = mutableListOf<Long>()
             val statusCodes = mutableListOf<Int>()
 
             repeat(repeatCount) {
                 val start = System.currentTimeMillis()
                 try {
                     val conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
-                        requestMethod = "GET"
-                        connectTimeout = 8_000
-                        readTimeout    = 8_000
+                        requestMethod          = "GET"
+                        connectTimeout         = 8_000
+                        readTimeout            = 8_000
                         instanceFollowRedirects = true
                     }
-                    val code = conn.responseCode
+                    val code    = conn.responseCode
                     val elapsed = System.currentTimeMillis() - start
                     statusCodes.add(code)
                     latencies.add(elapsed)
@@ -85,227 +113,112 @@ class TaskExecutor(private val context: Context) {
                     statusCodes.add(-1)
                     latencies.add(System.currentTimeMillis() - start)
                 }
-                // Small yield to avoid monopolising the thread
-                yield()
+                yield()  // Stay coroutine-cancellable between iterations
             }
 
-            val avgLatency = if (latencies.isNotEmpty()) latencies.average() else 0.0
             val successCount = statusCodes.count { it in 200..299 }
 
             JSONObject().apply {
-                put("target_url",        targetUrl)
-                put("repeat_count",      repeatCount)
-                put("success_count",     successCount)
-                put("failure_count",     repeatCount - successCount)
-                put("avg_latency_ms",    avgLatency.toLong())
-                put("min_latency_ms",    latencies.minOrNull() ?: 0L)
-                put("max_latency_ms",    latencies.maxOrNull() ?: 0L)
-                put("status_codes",      JSONArray(statusCodes))
-                put("latencies_ms",      JSONArray(latencies))
+                put("target_url",    targetUrl)
+                put("repeat_count",  repeatCount)
+                put("success_count", successCount)
+                put("failure_count", repeatCount - successCount)
+                put("avg_latency_ms", if (latencies.isEmpty()) 0L
+                                      else latencies.average().toLong())
+                put("min_latency_ms", latencies.minOrNull() ?: 0L)
+                put("max_latency_ms", latencies.maxOrNull() ?: 0L)
+                put("status_codes",  org.json.JSONArray(statusCodes))
+                put("latencies_ms",  org.json.JSONArray(latencies))
             }
         }
 
     // =========================================================================
-    // Task B — Web Scraping (Light)
+    // TYPE_SCRAPING — HTML Source Download
     // =========================================================================
 
     /**
-     * Light scraping: native HTTP fetch → HTML string → rudimentary CSS selector
-     * matching via regex (no full DOM parser dependency required).
+     * Downloads the raw HTML source of [target_url] using a native
+     * [HttpURLConnection] and returns the page content as a string.
+     *
+     * Expected payload fields:
+     *   target_url  — URL to scrape (required)
+     *
+     * Result keys:
+     *   target_url, html_length, html_snippet (first 4 KB), elapsed_ms
      */
-    private suspend fun executeScrapeLight(payload: JSONObject): JSONObject =
+    private suspend fun executeScraping(payload: JSONObject): JSONObject =
         withContext(Dispatchers.IO) {
-            val targetUrl   = payload.getString("target_url")
-            val cssSelector = payload.optString("css_selector", "body")
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+
+            val targetUrl = payload.getString("target_url")
+            val startMs   = System.currentTimeMillis()
 
             val html = fetchHtml(targetUrl)
-
-            // Simplified extraction: extract inner text from the first element
-            // matching the CSS selector tag (e.g. "h1", "p", ".class", "#id").
-            val extracted = extractByCssSelector(html, cssSelector)
+            val elapsed = System.currentTimeMillis() - startMs
 
             JSONObject().apply {
-                put("target_url",    targetUrl)
-                put("css_selector",  cssSelector)
-                put("extracted",     extracted)
-                put("html_length",   html.length)
+                put("target_url",  targetUrl)
+                put("html_length", html.length)
+                put("html_snippet", html.take(4_096))  // Cap at 4 KB for the result payload
+                put("elapsed_ms",  elapsed)
             }
         }
 
+    /**
+     * Executes a native HTTP GET and returns the response body as a String.
+     * Sends a desktop-style User-Agent to reduce bot-blocking.
+     */
     private fun fetchHtml(targetUrl: String): String {
         val conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            setRequestProperty("User-Agent",
-                "Mozilla/5.0 (Linux; Android 13; NovaGrid/1.0) AppleWebKit/537.36")
-            connectTimeout = 15_000
-            readTimeout    = 15_000
+            setRequestProperty(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 13; NovaGrid/1.0) AppleWebKit/537.36"
+            )
+            connectTimeout         = 15_000
+            readTimeout            = 15_000
             instanceFollowRedirects = true
         }
         return try {
-            conn.inputStream.bufferedReader().readText()
+            conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
         } finally {
             conn.disconnect()
         }
     }
 
-    /**
-     * Minimal CSS selector extraction.
-     * Supports: tag names ("h1", "p"), class (".highlight"), id ("#main").
-     */
-    private fun extractByCssSelector(html: String, selector: String): String {
-        val tag = when {
-            selector.startsWith("#") -> {
-                val id = selector.removePrefix("#")
-                val pattern = Regex("""<(\w+)[^>]*id=["']$id["'][^>]*>(.*?)</\1>""",
-                    setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
-                return pattern.find(html)?.groupValues?.getOrNull(2)
-                    ?.replace(Regex("<[^>]+>"), "")?.trim() ?: ""
-            }
-            selector.startsWith(".") -> {
-                val cls = selector.removePrefix(".")
-                val pattern = Regex("""<(\w+)[^>]*class=["'][^"']*$cls[^"']*["'][^>]*>(.*?)</\1>""",
-                    setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
-                return pattern.find(html)?.groupValues?.getOrNull(2)
-                    ?.replace(Regex("<[^>]+>"), "")?.trim() ?: ""
-            }
-            else -> selector  // Treat as plain tag name
-        }
-
-        val pattern = Regex(
-            """<$tag[^>]*>(.*?)</$tag>""",
-            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
-        )
-        return pattern.find(html)?.groupValues?.getOrNull(1)
-            ?.replace(Regex("<[^>]+>"), "")
-            ?.trim()
-            ?: ""
-    }
-
     // =========================================================================
-    // Task B — Web Scraping (Heavy / Headless WebView)
+    // TYPE_MATH — SHA-256 Brute-Force / Proof-of-Work
     // =========================================================================
 
     /**
-     * Heavy scraping: loads URL in an invisible WebView, waits for JS to execute,
-     * extracts the final rendered DOM, and optionally captures a screenshot.
+     * Performs a SHA-256 brute-force search.  For each attempt, appends an
+     * incrementing nonce to [input_data] and checks whether the resulting hash
+     * starts with [target_prefix].  Stops when a match is found or [iterations]
+     * are exhausted.
      *
-     * ⚠️  WebView must run on the main thread.  This method uses a coroutine
-     *     continuation bridge to safely hop between IO and Main.
-     */
-    @SuppressLint("SetJavaScriptEnabled")
-    private suspend fun executeScrapeHeavy(payload: JSONObject): JSONObject =
-        withContext(Dispatchers.Main) {
-            val targetUrl         = payload.getString("target_url")
-            val captureScreenshot = payload.optBoolean("capture_screenshot", false)
-
-            suspendCancellableCoroutine { continuation ->
-                val webView = WebView(context).apply {
-                    settings.javaScriptEnabled        = true
-                    settings.domStorageEnabled         = true
-                    settings.loadWithOverviewMode      = true
-                    settings.useWideViewPort           = true
-                    settings.blockNetworkLoads         = false
-                    isVerticalScrollBarEnabled         = false
-                    isHorizontalScrollBarEnabled       = false
-                }
-
-                webView.webViewClient = object : WebViewClient() {
-                    override fun onPageFinished(view: WebView, url: String) {
-                        // Allow JS frameworks a moment to hydrate
-                        Handler(Looper.getMainLooper()).postDelayed({
-                            // Extract full DOM via JS
-                            view.evaluateJavascript(
-                                "(function(){ return document.documentElement.outerHTML; })()"
-                            ) { domJson ->
-                                val dom = domJson?.removeSurrounding("\"")
-                                    ?.replace("\\n", "\n")
-                                    ?.replace("\\\"", "\"")
-                                    ?: ""
-
-                                val screenshotB64: String? = if (captureScreenshot) {
-                                    captureWebViewScreenshot(view)
-                                } else null
-
-                                if (continuation.isActive) {
-                                    continuation.resume(
-                                        JSONObject().apply {
-                                            put("target_url",      url)
-                                            put("dom_length",      dom.length)
-                                            put("dom_snippet",     dom.take(2_000))
-                                            put("screenshot_b64",  screenshotB64)
-                                        }
-                                    ) { _, _, _ -> }
-                                }
-
-                                webView.destroy()
-                            }
-                        }, 2_000L)  // 2-second delay for JS hydration
-                    }
-
-                    override fun onReceivedError(
-                        view: WebView,
-                        request: WebResourceRequest,
-                        error: WebResourceError,
-                    ) {
-                        if (continuation.isActive) {
-                            continuation.resumeWith(
-                                Result.failure(
-                                    IOException("WebView error: ${error.description}")
-                                )
-                            )
-                        }
-                        webView.destroy()
-                    }
-                }
-
-                webView.loadUrl(targetUrl)
-
-                continuation.invokeOnCancellation {
-                    webView.stopLoading()
-                    webView.destroy()
-                }
-            }
-        }
-
-    private fun captureWebViewScreenshot(webView: WebView): String? = try {
-        val bitmap = Bitmap.createBitmap(
-            webView.width.coerceAtLeast(1),
-            webView.height.coerceAtLeast(1),
-            Bitmap.Config.ARGB_8888,
-        )
-        val canvas = android.graphics.Canvas(bitmap)
-        webView.draw(canvas)
-        val baos = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.JPEG, 70, baos)
-        Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
-    } catch (e: Exception) {
-        Log.w(TAG, "Screenshot capture failed: ${e.message}")
-        null
-    }
-
-    // =========================================================================
-    // Task C — Mathematical: SHA-256 Brute-Force / Proof-of-Work
-    // =========================================================================
-
-    /**
-     * Searches for an input string whose SHA-256 hash starts with [targetPrefix].
-     * This is analogous to a simplified Bitcoin proof-of-work.
+     * This is structurally identical to Bitcoin's proof-of-work mechanism.
      *
-     * Payload fields:
-     *   algorithm      — "SHA-256" (currently the only supported algorithm)
-     *   input_data     — Base string to append the nonce to
+     * Expected payload fields:
+     *   algorithm      — Digest algorithm (default: "SHA-256")
+     *   input_data     — Base string to concatenate with the nonce
      *   target_prefix  — Required hash prefix (e.g. "0000")
-     *   iterations     — Maximum attempts before giving up
+     *   iterations     — Maximum attempts before giving up (default: 1 000 000)
+     *
+     * Result keys:
+     *   algorithm, input_data, target_prefix, found, nonce,
+     *   result_hash, attempts, elapsed_ms, hashes_per_sec
      */
-    private suspend fun executeMathHash(payload: JSONObject): JSONObject =
+    private suspend fun executeMath(payload: JSONObject): JSONObject =
         withContext(Dispatchers.Default) {
+            // Thermal safety — explicit background priority for CPU loop
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+
             val algorithm    = payload.optString("algorithm", "SHA-256")
             val inputData    = payload.optString("input_data", "novagrid")
             val targetPrefix = payload.optString("target_prefix", "0000")
-            val maxIter      = payload.optInt("iterations", 1_000_000)
+            val maxIter      = payload.optInt("iterations", 1_000_000).coerceIn(1, 50_000_000)
 
-            val digest = MessageDigest.getInstance(algorithm)
-
+            val digest  = MessageDigest.getInstance(algorithm)
             var nonce   = 0L
             var found   = false
             var resultHash = ""
@@ -313,17 +226,19 @@ class TaskExecutor(private val context: Context) {
 
             while (nonce < maxIter) {
                 val candidate = "$inputData:$nonce"
-                val hash = digest.digest(candidate.toByteArray())
-                    .joinToString("") { "%02x".format(it) }
+                val hashBytes = digest.digest(candidate.toByteArray(Charsets.UTF_8))
+                val hashHex   = hashBytes.joinToString("") { "%02x".format(it) }
 
-                if (hash.startsWith(targetPrefix)) {
-                    found = true
-                    resultHash = hash
+                if (hashHex.startsWith(targetPrefix)) {
+                    found      = true
+                    resultHash = hashHex
                     break
                 }
 
                 nonce++
-                // Yield every 10k iterations so the coroutine remains cancellable
+
+                // Yield every 10 000 iterations — keeps the coroutine cancellable
+                // and allows WorkManager to honour cancellation signals promptly.
                 if (nonce % 10_000L == 0L) yield()
             }
 
@@ -338,50 +253,17 @@ class TaskExecutor(private val context: Context) {
                 put("result_hash",    resultHash)
                 put("attempts",       nonce)
                 put("elapsed_ms",     elapsed)
-                put("hashes_per_sec", if (elapsed > 0) (nonce * 1000 / elapsed) else 0)
+                put("hashes_per_sec", if (elapsed > 0) nonce * 1_000L / elapsed else 0L)
             }
         }
 
-    // =========================================================================
-    // Task C — Mathematical: Monte-Carlo Simulation
-    // =========================================================================
+    // -----------------------------------------------------------------------
+    // Constants
+    // -----------------------------------------------------------------------
 
-    /**
-     * Monte-Carlo estimation of π.
-     *
-     * Strategy: Generate random (x, y) pairs in [0,1]²; count how many
-     * fall inside the unit circle. Ratio × 4 ≈ π.
-     *
-     * Payload fields:
-     *   iterations  — Number of random samples (default: 1_000_000)
-     */
-    private suspend fun executeMonteCarlo(payload: JSONObject): JSONObject =
-        withContext(Dispatchers.Default) {
-            val iterations = payload.optInt("iterations", 1_000_000)
-                .coerceIn(1, 100_000_000)
-
-            var insideCircle = 0L
-            val startMs = System.currentTimeMillis()
-            val rng = Random.Default
-
-            for (i in 0 until iterations) {
-                val x = rng.nextDouble()
-                val y = rng.nextDouble()
-                if (x * x + y * y <= 1.0) insideCircle++
-
-                if (i % 100_000 == 0) yield()  // Stay cancellable
-            }
-
-            val piEstimate = 4.0 * insideCircle.toDouble() / iterations.toDouble()
-            val elapsed    = System.currentTimeMillis() - startMs
-
-            JSONObject().apply {
-                put("iterations",    iterations)
-                put("inside_circle", insideCircle)
-                put("pi_estimate",   piEstimate)
-                put("pi_actual",     Math.PI)
-                put("error_percent", abs(piEstimate - Math.PI) / Math.PI * 100.0)
-                put("elapsed_ms",    elapsed)
-            }
-        }
+    companion object {
+        const val TYPE_PING     = "TYPE_PING"
+        const val TYPE_SCRAPING = "TYPE_SCRAPING"
+        const val TYPE_MATH     = "TYPE_MATH"
+    }
 }

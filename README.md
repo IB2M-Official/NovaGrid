@@ -1,130 +1,151 @@
-# 🌌 NovaGrid Compute
+# 🌌 NovaGrid Compute : Spécification Technique et Système Distribué
 
-> **Decentralized compute network powered by everyday smartphones.**
+> **Infrastructure de calcul décentralisée (DePIN) orchestrée sur une flotte de smartphones Android dormants.**
 
-NovaGrid is a decentralized physical infrastructure network (DePIN) designed to offload heavy computation workloads—such as web scraping, network telemetry, and mathematical processing—onto a distributed fleet of idle Android devices. 
-
-By leveraging native Android scheduling APIs, NovaGrid executes workloads strictly under user-consented, battery-safe parameters, presenting an ethical alternative to traditional ad monetization or intrusive background trackers.
+NovaGrid distribue des micro-tâches (Scraping, Inférence ML, Image Processing, Diagnostics Réseau et Mathématiques) à des appareils Android grand public. L'exécution repose sur le **consentement explicite (Opt-in)** en échange de fonctionnalités Premium, sans publicité et sans dégradation matérielle.
 
 ---
 
-## 💡 The Concept
+## 📐 1. Modèles Mathématiques et Dimensionnement Système
 
-Standard mobile monetization relies on ads that disrupt user experience or hidden trackers that drain batteries. NovaGrid flips the script. Developers integrate a lightweight SDK. In return for suppressing ads or unlocking premium features, users opt-in to contribute their phone's idle processing power to the grid.
+### Formule dynamique de Timeout ($T_{\text{timeout}}$)
+Afin d'absorber la gigue réseau (*jitter*) et la variance des capacités de calcul des smartphones, chaque tâche assignée dispose d'une durée limite de vie :
 
-### Strict Hardware Guarding
-To protect device health and user convenience, task execution is gated by strict boolean conditions:
-* **Wi-Fi Connection:** Only executes over unmetered Wi-Fi networks (zero exceptions; never consumes cellular data).
-* **Power Check:** Only runs when the device is actively charging **OR** the battery level is $\ge 70\%$.
-* **Thermal Safety:** Threads run with `Process.THREAD_PRIORITY_BACKGROUND`, preventing CPU spikes or heating.
+$$T_{\text{timeout}} = \alpha \times T_{\text{est}} + \beta \times \frac{S_{\text{payload}}}{\text{BW}_{\text{min}}} + \Delta_{\text{clock}}$$
 
----
+Où :
+* $T_{\text{est}}$ : Temps nominal de calcul estimé par le Dispatcher.
+* $\alpha$ : Facteur multiplicateur de charge ($\alpha = 2,0$ pour `PING`, `MATH`, `NETWORK_MAP` ; $\alpha = 4,0$ pour `SCRAPING` et `ML_INFERENCE`).
+* $S_{\text{payload}}$ : Taille du payload JSON transmis en octets.
+* $\text{BW}_{\text{min}}$ : Bande passante montante/descendante minimale garantie, fixée à $250\text{ ko/s}$ ($256\,000\text{ octets/s}$).
+* $\beta$ : Marge de transport réseau ($\beta = 1,5$).
+* $\Delta_{\text{clock}}$ : Marge de dérive d'horloge matérielle ($\Delta_{\text{clock}} = 5\text{ s}$).
 
-## 🏗️ Architecture
+### Budget mémoire (OOM Guard)
+Pour prémunir le système contre les arrêts brutaux du système Android (*Low Memory Killer*), chaque worker s'assure que :
 
-```
-┌─────────────────┐       Slices & Enqueues        ┌──────────────┐
-│   B2B Clients   │ ─────────────────────────────> │  PostgreSQL  │
-└─────────────────┘                                └──────────────┘
-         │                                                ▲
-         │ Push Workloads                                 │ Log Results
-         ▼                                                │
-┌─────────────────────────────────────────────────────────┼────────┐
-│ FastAPI Orchestrator (Backend)                          │        │
-│                                                         │        │
-│   ┌──────────────────┐  Pop/Watchdog   ┌─────────────┐  │        │
-│   │  Task Dispatch   │ <─────────────> │ Redis Queue │  │        │
-│   └──────────────────┘                 └─────────────┘  │        │
-│             ▲                                           │        │
-└─────────────┼───────────────────────────────────────────┼────────┘
-              │ Request Task / Submit Result              │
-              ▼                                           │
-┌─────────────────────────────────────────────────────────┼────────┐
-│ Kotlin Client (Android SDK)                             │        │
-│                                                         │        │
-│   ┌──────────────────┐  Enforce Gate   ┌─────────────┐  │        │
-│   │  Hardware Guard  │ <─────────────> │ NovaWorker  │ ─┘        │
-│   └──────────────────┘                 └─────────────┘           │
-└──────────────────────────────────────────────────────────────────┘
-```
+$$M_{\text{alloc}} \le \min\left(0,15 \times M_{\text{avail}},\, 96\text{ Mo}\right)$$
 
-1. **FastAPI Backend (Orchestrator):** The brain. Receives massive workloads from clients, chunks them into micro-tasks, and handles real-time assignments and resilient timeout-requeuing.
-2. **Redis & PostgreSQL (Task Queue & Database):** Redis manages real-time task queues and watchdog keys with dynamic TTLs. PostgreSQL stores persistent records, historical statistics, and B2B billing details.
-3. **Android Client SDK (Worker):** Integrates as a background process via Android `WorkManager`, periodically requesting, executing, and reporting task payloads when conditions are met.
+Toute allocation dynamique excédant cette borne déclenche une levée d'exception immédiate avec le code de sortie `TASK_MEMORY_OVERFLOW`.
+
+### Budget thermique et énergétique
+* **Taux de décharge maximal :** $\le 0,5\%/\text{min}$ en mode non branché.
+* **Priorité de scheduling :** Tous les threads de travail sont obligatoirement assignés à `Process.THREAD_PRIORITY_BACKGROUND`.
+
+### Modèle de Consensus et Confiance (Trust Score)
+Pour les calculs critiques redondants ($k=3$) :
+* **Unanimité :** $\text{Hash}(R_1) == \text{Hash}(R_2) == \text{Hash}(R_3) \implies$ Validation immédiate.
+* **Résolution majoritaire :** Si dissensus ($R_1 = R_2 \ne R_3$), validation de $R_1$ et application d'une pénalité au worker $W_3$ :
+  $$\text{Score}_{n+1} = \max\left(0,\, \text{Score}_n - 0,25\right)$$
+* **Seuil de révocation :** Si $\text{Score} < 0,50$, le nœud est révoqué et banni du réseau.
 
 ---
 
-## 🚀 Quickstart (Backend)
+## 🏛️ 2. Architecture Globale du Protocole
 
-Start the entire stack (FastAPI web server, PostgreSQL database, and Redis cache) using Docker Compose:
-
-```bash
-# Clone the repository
-git clone https://github.com/yourusername/novagrid-compute.git
-cd novagrid-compute
-
-# Launch the services
-docker-compose up --build
+```text
+ ┌──────────────────────┐         HTTP POST /api/v1/tasks/submit (X-API-Key)
+ │  Clients B2B Payants │ ────────────────────────────────────────────────────────┐
+ └──────────────────────┘                                                         │
+                                                                                  ▼
+┌──────────────────────────────────────────────────────────────────────────────────────────────┐
+│ FastAPI Orchestrator (Backend)                                                               │
+│                                                                                              │
+│   ┌─────────────────────┐      Push UUIDs (FIFO)       ┌────────────────────────────────┐    │
+│   │ TrustEngine & Auth  │ ───────────────────────────> │ Redis Engine                   │    │
+│   └─────────────────────┘                              │ • File d'attente novagrid:queue│    │
+│              ▲                                         │ • Watchdog TTL de Timeout      │    │
+│              │ GET /workers/get-task                   │ • Métadonnées des Workers      │    │
+│              │ POST /workers/submit-result             └────────────────────────────────┘    │
+└──────────────┼──────────────────────────────────────────────────────────┼────────────────────┘
+               │                                                          │
+               ▼                                                          ▼
+┌───────────────────────────────────────────────────────┐       ┌──────────────────┐
+│ SDK Android Client (:novagrid-sdk)                    │       │ PostgreSQL 16    │
+│                                                       │       │ (Persistance     │
+│   ┌─────────────────┐       ┌─────────────────────┐   │       │ long-terme des   │
+│   │  HardwareGuard  │ <───> │     NovaWorker      │ ──┼─────> │ batches et logs) │
+│   │  (Wi-Fi/Power)  │       │ (WorkManager Loop)  │   │       └──────────────────┘
+│   └─────────────────┘       └─────────────────────┘   │
+│                                        │              │
+│                                        ▼              │
+│                             ┌─────────────────────┐   │
+│                             │    TaskExecutor     │   │
+│                             │ (Background Thread) │   │
+│                             └─────────────────────┘   │
+└───────────────────────────────────────────────────────┘
 ```
-
-The API docs will be interactive and available at `http://localhost:8000/docs`.
 
 ---
 
-## 📱 SDK Integration
+## 📡 3. Spécification de l'API REST (Exemples de Payloads)
 
-Integrating NovaGrid into an Android application is straightforward.
-
-### 1. Add Dependency
-Add the SDK repository and dependency to your Gradle configuration:
-
-```groovy
-// build.gradle (Project)
-repositories {
-    maven { url 'https://maven.novagrid.network/releases' }
-}
-
-// build.gradle (Module)
-dependencies {
-    implementation 'com.novagrid:sdk-android:1.0.0'
-}
-```
-
-### 2. Initialize the Worker
-Initialize the `NovaWorker` in your `Application` subclass or primary Activity. WorkManager takes care of persistent scheduling, even if the device restarts:
-
-```kotlin
-package com.example.myapp
-
-import android.app.Application
-import androidx.work.ExistingPeriodicWorkPolicy
-import androidx.work.WorkManager
-import com.novagrid.sdk.NovaWorker
-
-class MyApplication : Application() {
-
-    override fun onCreate() {
-        super.onCreate()
-
-        // Configure and queue the periodic worker
-        val workRequest = NovaWorker.buildPeriodicRequest(
-            serverUrl = "https://api.novagrid.network"
-        )
-
-        WorkManager.getInstance(this).enqueueUniquePeriodicWork(
-            "NovaGridWorker",
-            ExistingPeriodicWorkPolicy.KEEP, // Retain existing schedule on startup
-            workRequest
-        )
+### Ingestion d'une charge de travail (B2B)
+`POST /api/v1/tasks/submit`
+```json
+{
+  "client_id": "client_enterprise_99",
+  "workload_name": "Inférence & Analyse Distribuée",
+  "items": [
+    {
+      "task_type": "TYPE_ML_INFERENCE",
+      "payload": {
+        "vector_a": [0.12, -0.45, 0.88, 0.31],
+        "vector_b": [0.08, -0.41, 0.92, 0.29]
+      },
+      "estimated_seconds": 15,
+      "priority": 1
+    },
+    {
+      "task_type": "TYPE_IMAGE_PROCESS",
+      "payload": {
+        "image_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+      },
+      "estimated_seconds": 20,
+      "priority": 5
     }
+  ]
+}
+```
+
+### Enregistrement d'un Worker
+`POST /api/v1/workers/register`
+```json
+{
+  "hardware_uuid_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "android_version": 34,
+  "total_ram_mb": 5890,
+  "cpu_cores": 8
 }
 ```
 
 ---
 
-## ⚖️ License & Dual-Licensing
+## 📦 4. Guide d'Intégration du SDK (En 3 Lignes)
 
-This project is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**. 
+### Dans le `build.gradle` (Module) :
+```groovy
+dependencies {
+    implementation 'com.github.novagrid:novagrid-sdk:1.5.0'
+}
+```
 
-### Commercial Dual-License
-Because of the AGPL-3.0 license restrictions, any modifications, integrations, or server SaaS usage of this project requires open-sourcing the parent system code. For companies wishing to incorporate NovaGrid code into closed-source commercial platforms, private licensing is available. Please reach out to `licensing@novagrid.network` for pricing and terms.
+### Dans la classe `Application` ou `MainActivity` :
+```kotlin
+// 1. Initialiser le SDK
+NovaGrid.initialize(context = applicationContext, serverUrl = "https://api.novagrid.network", apiKey = "VOTRE_CLE_API")
+
+// 2. Démarrer la boucle de calcul (s'exécute uniquement si Wi-Fi + (Charge OU Batterie >= 70%))
+NovaGrid.startCompute(context = applicationContext)
+```
+
+---
+
+## ⚖️ 5. Licence AGPL-3.0 et Modèle Commercial
+
+Ce projet est distribué sous licence **GNU Affero General Public License v3.0 (AGPL-3.0)**.
+
+### Droits et Obligations :
+* **Droit de copie et modification :** Vous pouvez librement tester, compiler et héberger le code NovaGrid.
+* **Obligation de partage réciproque (Copyleft réseau) :** Toute entité qui modifie ou exploite ce logiciel en mode SaaS/Cloud à travers un réseau est **légalement tenue d'ouvrir l'intégralité du code source** de son service sous licence AGPL-3.0.
+* **Double licence (Dual-Licensing) :** Si votre entreprise ne souhaite pas ouvrir le code de son écosystème propriétaire, une **Licence Commerciale Privée** payante est disponible auprès de `licensing@novagrid.network`.

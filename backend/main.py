@@ -1,8 +1,24 @@
 """
 NovaGrid Compute — Backend Entry Point
 =======================================
-FastAPI application with async task dispatching, Redis-backed task queue,
-PostgreSQL persistence, and an automated timeout-requeue background loop.
+FastAPI application with:
+  • Async task dispatching via Redis queue
+  • PostgreSQL persistence via SQLAlchemy async
+  • Dynamic timeout calculation (estimated × 2)
+  • Self-healing background requeue loop for timed-out tasks
+
+Endpoints
+─────────
+  POST /api/v1/tasks/submit        — B2B: submit a workload, enqueue in Redis
+  GET  /api/v1/workers/get-task    — SDK: claim the next available task
+  POST /api/v1/workers/submit-result — SDK: deliver a completed result
+
+Architecture
+────────────
+  B2B Client ──► /tasks/submit ──► PostgreSQL + Redis queue
+  Android SDK ─► /workers/get-task ◄── Redis (LPOP)
+  Android SDK ──► /workers/submit-result ──► PostgreSQL  
+  Background ─── Requeue loop (timeout watchdog via Redis TTL)
 """
 
 import asyncio
@@ -35,46 +51,51 @@ logger = logging.getLogger("novagrid.main")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
-    Startup:
-      • Create PostgreSQL tables (idempotent via CREATE IF NOT EXISTS).
-      • Verify Redis connectivity.
-      • Launch the background timeout-requeue loop.
-    Shutdown:
-      • Cancel the requeue loop gracefully.
-      • Close Redis pool.
-    """
-    logger.info("🚀 NovaGrid backend starting up…")
+    Startup sequence:
+      1. Create all PostgreSQL tables (idempotent).
+      2. Verify Redis connectivity with a PING.
+      3. Launch the background timeout-requeue loop as an asyncio Task.
 
-    # 1. Initialise PostgreSQL schema
+    Shutdown sequence:
+      1. Cancel the requeue loop gracefully.
+      2. Close the Redis pool and SQLAlchemy engine.
+    """
+    logger.info("🚀  NovaGrid backend starting up…")
+
+    # ── 1. PostgreSQL schema
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-    logger.info("✅ PostgreSQL schema ready.")
+    logger.info("✅  PostgreSQL schema ready.")
 
-    # 2. Verify Redis
+    # ── 2. Redis
     redis = await get_redis_pool()
     await redis.ping()
-    logger.info("✅ Redis connection verified.")
+    logger.info("✅  Redis connection verified.")
 
-    # 3. Start background requeue loop
+    # ── 3. Background requeue loop
     requeue_loop = TimeoutRequeueLoop(redis_pool=redis)
-    loop_task = asyncio.create_task(requeue_loop.run(), name="timeout-requeue-loop")
-    logger.info("✅ Timeout-requeue loop started.")
+    loop_task = asyncio.create_task(
+        requeue_loop.run(), name="timeout-requeue-loop"
+    )
+    logger.info("✅  Timeout-requeue loop started.")
 
+    # Store shared state on app for dependency injection
     app.state.redis = redis
     app.state.requeue_task = loop_task
 
-    yield  # ← Application is now serving requests
+    yield  # ◄─ Application is live and serving requests
 
-    # Shutdown
-    logger.info("🛑 NovaGrid backend shutting down…")
+    # ── Shutdown
+    logger.info("🛑  NovaGrid backend shutting down…")
     loop_task.cancel()
     try:
         await loop_task
     except asyncio.CancelledError:
         logger.info("Requeue loop cancelled cleanly.")
+
     await redis.aclose()
     await engine.dispose()
-    logger.info("✅ Resources released.")
+    logger.info("✅  All resources released.")
 
 
 # ---------------------------------------------------------------------------
@@ -85,7 +106,10 @@ def create_app() -> FastAPI:
         title="NovaGrid Compute API",
         description=(
             "Distributed compute infrastructure powered by opt-in Android devices. "
-            "Supports web scraping, stress testing, and mathematical computation workloads."
+            "Supports web scraping, stress testing, and mathematical computation workloads.\n\n"
+            "**B2B endpoint:** `POST /api/v1/tasks/submit`\n"
+            "**SDK endpoints:** `GET /api/v1/workers/get-task` · "
+            "`POST /api/v1/workers/submit-result`"
         ),
         version="1.0.0",
         docs_url="/docs",
@@ -95,7 +119,7 @@ def create_app() -> FastAPI:
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],          # Tighten for production
+        allow_origins=["*"],          # Tighten in production
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -105,7 +129,7 @@ def create_app() -> FastAPI:
 
     @app.get("/health", tags=["Health"])
     async def health_check():
-        """Quick liveness probe."""
+        """Liveness probe for load balancers and Docker health checks."""
         return JSONResponse({"status": "ok", "service": "novagrid-backend"})
 
     return app
@@ -115,7 +139,7 @@ app = create_app()
 
 
 # ---------------------------------------------------------------------------
-# Dev entry point
+# Development entry point
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
     uvicorn.run(
