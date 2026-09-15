@@ -1,13 +1,7 @@
 """
 NovaGrid — Pydantic Schemas (Enterprise Specification)
 ======================================================
-Updated with new task types:
-  • TYPE_PING
-  • TYPE_SCRAPING
-  • TYPE_MATH
-  • TYPE_ML_INFERENCE
-  • TYPE_IMAGE_PROCESS
-  • TYPE_NETWORK_MAP
+Data contracts between the Android SDK, B2B enterprise clients, and the API gateway.
 """
 
 from __future__ import annotations
@@ -33,11 +27,11 @@ class TaskType(str, enum.Enum):
 
 
 class TaskStatus(str, enum.Enum):
-    PENDING          = "PENDING"
-    EN_COURS         = "EN_COURS"
-    COMPLETED        = "COMPLETED"
-    ECHEC_TIMEOUT    = "ECHEC_TIMEOUT"
-    ECHEC_ERREUR     = "ECHEC_ERREUR"
+    PENDING        = "PENDING"
+    PROCESSING     = "PROCESSING"
+    COMPLETED      = "COMPLETED"
+    FAILED_TIMEOUT = "FAILED_TIMEOUT"
+    FAILED_ERROR   = "FAILED_ERROR"
 
 
 # ---------------------------------------------------------------------------
@@ -46,24 +40,24 @@ class TaskStatus(str, enum.Enum):
 
 class TaskPayload(BaseModel):
     # ── TYPE_PING / TYPE_SCRAPING
-    target_url: Optional[str] = Field(None, description="URL to ping or scrape.")
-    repeat_count: Optional[int] = Field(None, ge=1, le=500, description="Repetitions for ping.")
+    target_url: Optional[str] = Field(None, description="Target endpoint URL to ping or scrape.")
+    repeat_count: Optional[int] = Field(None, ge=1, le=500, description="Repetition count for HTTP ping requests.")
 
     # ── TYPE_MATH
-    algorithm: Optional[str] = Field(None, description="Hash or math algorithm (e.g. SHA-256).")
-    input_data: Optional[str] = Field(None, description="Input seed string.")
-    target_prefix: Optional[str] = Field(None, description="Prefix to match for hash PoW.")
-    iterations: Optional[int] = Field(None, ge=1, description="Iteration ceiling.")
+    algorithm: Optional[str] = Field(None, description="Cryptographic hashing or mathematical algorithm (e.g., SHA-256).")
+    input_data: Optional[str] = Field(None, description="Seed input string for computation.")
+    target_prefix: Optional[str] = Field(None, description="Target leading character pattern for proof-of-work.")
+    iterations: Optional[int] = Field(None, ge=1, description="Upper bound for computation iterations.")
 
     # ── TYPE_ML_INFERENCE
-    vector_a: Optional[List[float]] = Field(None, description="Embedding vector A.")
-    vector_b: Optional[List[float]] = Field(None, description="Embedding vector B.")
+    vector_a: Optional[List[float]] = Field(None, description="Embedding vector A for cosine similarity or inference.")
+    vector_b: Optional[List[float]] = Field(None, description="Embedding vector B for cosine similarity or inference.")
 
     # ── TYPE_IMAGE_PROCESS
-    image_base64: Optional[str] = Field(None, description="Base64-encoded image input.")
+    image_base64: Optional[str] = Field(None, description="Base64-encoded raw image input bytes.")
 
     # ── TYPE_NETWORK_MAP
-    target_hosts: Optional[List[str]] = Field(None, description="List of domain names or IPs.")
+    target_hosts: Optional[List[str]] = Field(None, description="List of target domains or IP addresses for network diagnostics.")
 
 
 # ---------------------------------------------------------------------------
@@ -71,11 +65,11 @@ class TaskPayload(BaseModel):
 # ---------------------------------------------------------------------------
 
 class TaskResponse(BaseModel):
-    task_id: UUID
-    task_type: TaskType
-    payload: TaskPayload
-    timeout_seconds: int = Field(..., description="Hard execution deadline calculated dynamically.")
-    estimated_seconds: int = Field(..., description="Server nominal execution time estimate.")
+    task_id: UUID = Field(..., description="Unique task identifier.")
+    task_type: TaskType = Field(..., description="Classification type of computational workload.")
+    payload: TaskPayload = Field(..., description="Parameter payload tailored to task_type.")
+    timeout_seconds: int = Field(..., description="Dynamic hard execution deadline.")
+    estimated_seconds: int = Field(..., description="Nominal estimated execution time.")
 
 
 # ---------------------------------------------------------------------------
@@ -83,24 +77,24 @@ class TaskResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 class WorkloadItem(BaseModel):
-    task_type: TaskType
-    payload: TaskPayload
-    estimated_seconds: int = Field(30, ge=1)
-    priority: int = Field(5, ge=1, le=10)
+    task_type: TaskType = Field(..., description="Task classification category.")
+    payload: TaskPayload = Field(..., description="Execution payload.")
+    estimated_seconds: int = Field(30, ge=1, description="Estimated nominal compute duration.")
+    priority: int = Field(5, ge=1, le=10, description="Queue scheduling priority (1=highest, 10=lowest).")
 
 
 class WorkloadSubmitPayload(BaseModel):
     client_id: str = Field(..., description="Authenticated B2B client identifier.")
-    workload_name: str = Field(..., description="Workload batch descriptor.")
-    items: List[WorkloadItem] = Field(..., min_length=1)
-    callback_url: Optional[str] = Field(None, description="Webhook URL triggered upon batch completion.")
+    workload_name: str = Field(..., description="Descriptive identifier for this batch workload.")
+    items: List[WorkloadItem] = Field(..., min_length=1, description="Collection of tasks to enqueue.")
+    callback_url: Optional[str] = Field(None, description="Webhook endpoint triggered upon batch completion.")
 
 
 class WorkloadSubmitResponse(BaseModel):
-    batch_id: UUID
-    task_count: int
-    task_ids: List[str]
-    estimated_completion_seconds: int
+    batch_id: UUID = Field(..., description="Unique batch workload identifier.")
+    task_count: int = Field(..., description="Total micro-tasks successfully enqueued.")
+    task_ids: List[str] = Field(..., description="Array of generated task UUIDs.")
+    estimated_completion_seconds: int = Field(..., description="Aggregated fleet completion estimate.")
     message: str = "Workload accepted and enqueued."
 
 
@@ -109,16 +103,16 @@ class WorkloadSubmitResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 class WorkerClaimPayload(BaseModel):
-    device_id: str
-    sdk_version: str = "1.5.0"
-    battery_level: int = Field(..., ge=0, le=100)
-    is_charging: bool
+    device_id: str = Field(..., description="Hardware-derived worker node identifier.")
+    sdk_version: str = Field("1.5.0", description="Installed NovaGrid SDK version.")
+    battery_level: int = Field(..., ge=0, le=100, description="Current battery percentage.")
+    is_charging: bool = Field(..., description="Whether device is currently connected to external power.")
 
 
 class WorkerSubmitResultPayload(BaseModel):
-    task_id: UUID
-    device_id: str
-    success: bool
-    result: Optional[Dict[str, Any]] = None
-    error_message: Optional[str] = None
-    execution_time_ms: int = Field(..., ge=0)
+    task_id: UUID = Field(..., description="Task UUID corresponding to submitted result.")
+    device_id: str = Field(..., description="Hardware-derived worker node identifier.")
+    success: bool = Field(..., description="True if computation completed without runtime error.")
+    result: Optional[Dict[str, Any]] = Field(None, description="Output dictionary payload.")
+    error_message: Optional[str] = Field(None, description="Descriptive error code or message if execution failed.")
+    execution_time_ms: int = Field(..., ge=0, description="Wall-clock execution time measured on device in milliseconds.")

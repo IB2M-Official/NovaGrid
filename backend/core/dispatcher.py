@@ -3,21 +3,20 @@ NovaGrid — Dispatcher (Core Business Logic)
 ============================================
 Orchestrates the full lifecycle of every micro-task:
 
-  ingest_workload  → Slice a B2B WorkloadSubmitPayload into TaskModel rows,
-                     persist to PostgreSQL, push UUIDs onto the Redis queue.
+  ingest_workload  → Slices a B2B WorkloadSubmitPayload into TaskModel rows,
+                     persists to PostgreSQL, and pushes UUIDs onto Redis queue.
 
-  assign_task      → Atomically LPOP a task UUID from Redis, mark EN_COURS,
-                     set a Redis watchdog key with TTL = timeout_seconds,
-                     return TaskResponse to the Android SDK.
+  assign_task      → Atomically pops (LPOP) the next task UUID from Redis, marks
+                     as PROCESSING, sets Redis watchdog key with TTL = timeout_seconds,
+                     and returns TaskResponse to the claiming worker node.
 
-  receive_result   → Validate the WorkerSubmitResultPayload, mark COMPLETED
-                     (or ECHEC_ERREUR), delete the watchdog, fire webhook if
-                     the entire batch is now done.
+  receive_result   → Validates WorkerSubmitResultPayload, marks status as COMPLETED
+                     (or FAILED_ERROR), deletes watchdog key, and triggers webhook
+                     upon complete batch resolution.
 
-Redis key conventions
-─────────────────────
-  novagrid:queue            — LIST  (RPUSH enqueue / LPOP dequeue — FIFO)
-  novagrid:watchdog:<uuid>  — STRING  TTL = timeout_seconds
+Redis key conventions:
+  novagrid:queue            — LIST   (RPUSH enqueue / LPOP dequeue — FIFO)
+  novagrid:watchdog:<uuid>  — STRING TTL = timeout_seconds
                               Expiry detected by TimeoutRequeueLoop.
 """
 
@@ -64,10 +63,10 @@ class Dispatcher:
         db: AsyncSession,
     ) -> WorkloadSubmitResponse:
         """
-        1. Create a BatchModel in PostgreSQL.
-        2. For each WorkloadItem create a TaskModel with computed timeout.
-        3. RPUSH all task UUIDs onto the Redis FIFO queue.
-        4. Return a WorkloadSubmitResponse with the batch summary.
+        1. Creates BatchModel in PostgreSQL.
+        2. Creates TaskModel instances with dynamic timeouts for each item.
+        3. Enqueues (RPUSH) task UUIDs onto the Redis FIFO queue.
+        4. Returns WorkloadSubmitResponse with batch metadata.
         """
         batch_id = uuid4()
 
@@ -85,7 +84,6 @@ class Dispatcher:
 
         for item in payload.items:
             task_id = uuid4()
-            # Core business rule: timeout = estimated × multiplier (min ×2)
             timeout = calculate_timeout(item.task_type, item.estimated_seconds)
             total_estimated += item.estimated_seconds
 
@@ -104,7 +102,6 @@ class Dispatcher:
 
         await db.commit()
 
-        # Enqueue all task UUIDs (RPUSH = FIFO tail insertion)
         if task_ids:
             await self.redis.rpush(QUEUE_KEY, *task_ids)
 
@@ -130,16 +127,15 @@ class Dispatcher:
         db: AsyncSession,
     ) -> TaskResponse | None:
         """
-        1. LPOP the oldest task UUID from Redis (non-blocking).
-        2. Load the TaskModel from PostgreSQL.
-        3. Mark EN_COURS + record assigned_device_id.
-        4. Set Redis watchdog key with TTL = timeout_seconds.
-        5. Return TaskResponse to the SDK.
-        Returns None if the queue is empty.
+        1. Pops oldest task UUID from Redis (non-blocking).
+        2. Retrieves TaskModel record from PostgreSQL.
+        3. Updates status to PROCESSING and registers assigned_device_id.
+        4. Initializes Redis watchdog with TTL = timeout_seconds.
+        5. Returns TaskResponse payload to worker.
         """
         raw = await self.redis.lpop(QUEUE_KEY)
         if raw is None:
-            return None  # Queue empty → SDK receives HTTP 204
+            return None  # Queue empty
 
         task_id_str = raw.decode() if isinstance(raw, bytes) else raw
 
@@ -155,16 +151,16 @@ class Dispatcher:
         task: TaskModel | None = result.scalar_one_or_none()
 
         if task is None or task.status == TaskStatus.COMPLETED.value:
-            logger.warning("Popped stale/missing task %s — skipping.", task_id)
+            logger.warning("Popped stale or missing task %s — skipping.", task_id)
             return None
 
-        # Transition: PENDING → EN_COURS
-        task.status            = TaskStatus.EN_COURS.value
+        # Transition state: PENDING -> PROCESSING
+        task.status             = TaskStatus.PROCESSING.value
         task.assigned_device_id = claim.device_id
-        task.assigned_at       = datetime.now(timezone.utc)
+        task.assigned_at        = datetime.now(timezone.utc)
         await db.commit()
 
-        # Arm the Redis watchdog (expires when timeout is reached)
+        # Arm Redis watchdog key
         watchdog_key = f"{WATCHDOG_PREFIX}{task_id}"
         await self.redis.set(
             watchdog_key,
@@ -173,7 +169,7 @@ class Dispatcher:
         )
 
         logger.info(
-            "Task %s (%s) → device %s | timeout=%ds",
+            "Task %s (%s) assigned to worker %s | timeout=%ds",
             task_id, task.task_type, claim.device_id, task.timeout_seconds,
         )
 
@@ -195,12 +191,11 @@ class Dispatcher:
         db: AsyncSession,
     ) -> bool:
         """
-        1. Validate task exists and is still EN_COURS.
-        2. Verify device ownership.
-        3. Persist result.  Mark COMPLETED or ECHEC_ERREUR.
-        4. Delete the Redis watchdog (prevents false timeout requeue).
-        5. Fire batch completion webhook if all tasks are done.
-        Returns True on success, False on any validation failure.
+        1. Validates task exists and remains in PROCESSING state.
+        2. Validates worker device ownership.
+        3. Commits result, transitions status to COMPLETED or FAILED_ERROR.
+        4. Deletes Redis watchdog to prevent false timeout requeue.
+        5. Fires batch completion webhook if all batch tasks are done.
         """
         result = await db.execute(
             select(TaskModel).where(TaskModel.task_id == payload.task_id)
@@ -208,36 +203,36 @@ class Dispatcher:
         task: TaskModel | None = result.scalar_one_or_none()
 
         if task is None:
-            logger.warning("Result for unknown task %s.", payload.task_id)
+            logger.warning("Received result for unknown task: %s", payload.task_id)
             return False
 
-        if task.status != TaskStatus.EN_COURS.value:
+        if task.status != TaskStatus.PROCESSING.value:
             logger.warning(
-                "Task %s in status '%s' — ignoring late submission.",
+                "Task %s has unexpected status '%s' — ignoring submission.",
                 payload.task_id, task.status,
             )
             return False
 
         if task.assigned_device_id != payload.device_id:
             logger.warning(
-                "Device mismatch on task %s: expected %s, got %s.",
+                "Device assignment mismatch on task %s: expected %s, got %s.",
                 payload.task_id, task.assigned_device_id, payload.device_id,
             )
             return False
 
-        # Persist result
-        task.status          = TaskStatus.COMPLETED.value if payload.success \
-                               else TaskStatus.ECHEC_ERREUR.value
-        task.result_payload  = payload.result
-        task.error_message   = payload.error_message
-        task.completed_at    = datetime.now(timezone.utc)
+        # Commit output
+        task.status            = TaskStatus.COMPLETED.value if payload.success \
+                                 else TaskStatus.FAILED_ERROR.value
+        task.result_payload    = payload.result
+        task.error_message     = payload.error_message
+        task.completed_at      = datetime.now(timezone.utc)
         task.execution_time_ms = payload.execution_time_ms
         await db.commit()
 
-        # Disarm the Redis watchdog (task resolved before TTL expired)
+        # Disarm watchdog
         await self.redis.delete(f"{WATCHDOG_PREFIX}{payload.task_id}")
 
-        # Check for batch completion → fire webhook
+        # Check for batch completion
         await self._maybe_fire_callback(task.batch_id, db)
 
         return True
@@ -247,7 +242,7 @@ class Dispatcher:
     # ------------------------------------------------------------------
 
     async def _maybe_fire_callback(self, batch_id: UUID, db: AsyncSession):
-        """POST to the B2B callback URL when all tasks in a batch are resolved."""
+        """Dispatches HTTP POST to B2B callback URL when all batch tasks are resolved."""
         result = await db.execute(
             select(BatchModel).where(BatchModel.batch_id == batch_id)
         )
@@ -260,15 +255,15 @@ class Dispatcher:
                 TaskModel.batch_id == batch_id,
                 TaskModel.status.in_([
                     TaskStatus.PENDING.value,
-                    TaskStatus.EN_COURS.value,
+                    TaskStatus.PROCESSING.value,
                 ]),
             )
         )
         if pending.scalar_one() > 0:
-            return  # Batch not yet complete
+            return
 
         logger.info(
-            "Batch %s fully complete — firing webhook to %s",
+            "Batch %s completed — dispatching webhook to %s",
             batch_id, batch.callback_url,
         )
         try:
@@ -278,4 +273,4 @@ class Dispatcher:
                     json={"batch_id": str(batch_id), "status": "COMPLETED"},
                 )
         except Exception as exc:
-            logger.error("Webhook to %s failed: %s", batch.callback_url, exc)
+            logger.error("Webhook invocation failed for %s: %s", batch.callback_url, exc)

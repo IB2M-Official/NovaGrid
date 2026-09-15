@@ -37,7 +37,7 @@ def calculate_formal_timeout(task_type: TaskType, estimated_seconds: float, payl
     Computes dynamic timeout via:
     T_timeout = alpha * T_est + beta * (S_payload / BW_min) + Delta_clock
     """
-    alpha = 4.0 if task_type in [TaskType.TYPE_SCRAPING, TaskType.TYPE_ML_INFERENCE] else 2.0
+    alpha = 4.0 if task_type in [TaskType.TYPE_SCRAPING, TaskType.TYPE_ML_INFERENCE, TaskType.TYPE_IMAGE_PROCESS] else 2.0
     beta = 1.5  # Transport safety factor
     transfer_latency = beta * (payload_bytes / BW_MIN_BYTES_PER_SEC)
     raw_timeout = (alpha * estimated_seconds) + transfer_latency + DELTA_CLOCK_SEC
@@ -118,7 +118,10 @@ async def get_task_status(
     task = result.scalar_one_or_none()
 
     if not task:
-        raise HTTPException(status_code=404, detail="Task ID not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="TASK_NOT_FOUND"
+        )
 
     return {
         "task_id": str(task.task_id),

@@ -1,7 +1,7 @@
 """
 NovaGrid — SQLAlchemy Models (PostgreSQL)
 ==========================================
-Defines the ORM layer for tasks and batches.
+Defines the ORM layer for tasks, batches, and persistence.
 """
 
 from __future__ import annotations
@@ -30,10 +30,10 @@ from infrastructure.db import Base
 
 class TaskStatus(str, enum.Enum):
     PENDING       = "PENDING"
-    EN_COURS      = "EN_COURS"
+    PROCESSING    = "PROCESSING"
     COMPLETED     = "COMPLETED"
-    ECHEC_TIMEOUT = "ECHEC_TIMEOUT"
-    ECHEC_ERREUR  = "ECHEC_ERREUR"
+    FAILED_TIMEOUT = "FAILED_TIMEOUT"
+    FAILED_ERROR  = "FAILED_ERROR"
 
 
 class BatchModel(Base):
@@ -92,7 +92,7 @@ class TaskModel(Base):
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     execution_time_ms: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
 
-    # Reliability
+    # Reliability & consensus
     retry_count: Mapped[int] = mapped_column(Integer, default=0)
 
     # Timestamps

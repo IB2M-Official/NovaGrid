@@ -1,7 +1,7 @@
 """
 NovaGrid — Worker Fleet API
 ===========================
-Handles node registration, heartbeat metadata, task attribution, and output ingestion.
+Handles worker node registration, hardware telemetry, task assignment, and result submission.
 """
 
 import json
@@ -24,15 +24,15 @@ logger = logging.getLogger("novagrid.api.workers")
 router = APIRouter()
 
 class WorkerRegisterPayload(BaseModel):
-    hardware_uuid_hash: str = Field(..., description="SHA-256 hashed Android hardware ID")
-    android_version: int = Field(..., description="SDK Int, e.g. 33, 34")
-    total_ram_mb: int = Field(..., description="Total device RAM in megabytes")
-    cpu_cores: int = Field(..., description="Number of logical processing cores")
+    hardware_uuid_hash: str = Field(..., description="SHA-256 hashed Android hardware ID.")
+    android_version: int = Field(..., description="Android API SDK level (e.g., 33, 34).")
+    total_ram_mb: int = Field(..., description="Total device physical memory in megabytes.")
+    cpu_cores: int = Field(..., description="Number of logical CPU processing cores.")
 
 @router.post(
     "/register",
     status_code=status.HTTP_201_CREATED,
-    summary="Register or Authenticate an Active Android Worker Node"
+    summary="Register or authenticate an Android worker node"
 )
 async def register_worker(payload: WorkerRegisterPayload):
     redis = await get_redis_pool()
@@ -45,7 +45,7 @@ async def register_worker(payload: WorkerRegisterPayload):
     if is_revoked:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Worker is permanently revoked due to trust degradation."
+            detail="WORKER_REVOKED_TRUST_THRESHOLD_EXCEEDED"
         )
 
     await redis.hset(
@@ -73,12 +73,12 @@ async def register_worker(payload: WorkerRegisterPayload):
 @router.get(
     "/get-task",
     response_model=TaskResponse,
-    summary="Claim Oldest Available Task"
+    summary="Claim the oldest available task from queue"
 )
 async def get_task(
-    worker_id: str = Query(..., description="Hashed hardware worker ID"),
-    battery_level: int = Query(..., ge=0, le=100),
-    is_charging: bool = Query(...),
+    worker_id: str = Query(..., description="Hashed hardware worker ID."),
+    battery_level: int = Query(..., ge=0, le=100, description="Current battery percentage."),
+    is_charging: bool = Query(..., description="Whether device is currently connected to external power."),
     db: AsyncSession = Depends(get_db)
 ):
     redis = await get_redis_pool()
@@ -86,7 +86,10 @@ async def get_task(
     
     score = await trust_engine.get_worker_trust(worker_id)
     if score < REVOCATION_THRESHOLD:
-        raise HTTPException(status_code=403, detail="Worker revoked. Contact network administrator.")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="WORKER_REVOKED_TRUST_THRESHOLD_EXCEEDED"
+        )
 
     dispatcher = Dispatcher(redis)
     from core.schemas import WorkerClaimPayload
@@ -107,7 +110,7 @@ async def get_task(
 @router.post(
     "/submit-result",
     status_code=status.HTTP_200_OK,
-    summary="Submit Output with Proof of Computation"
+    summary="Submit executed workload result"
 )
 async def submit_result(
     payload: WorkerSubmitResultPayload,
@@ -117,5 +120,8 @@ async def submit_result(
     dispatcher = Dispatcher(redis)
     success = await dispatcher.receive_result(payload=payload, db=db)
     if not success:
-        raise HTTPException(status_code=409, detail="Task expired, mismatch or already finalized.")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="TASK_SUBMISSION_REJECTED_EXPIRED_OR_INVALID"
+        )
     return {"status": "accepted", "task_id": str(payload.task_id)}

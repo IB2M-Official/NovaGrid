@@ -1,56 +1,53 @@
 """
 NovaGrid — Timeout Calculator
 ==============================
-Implements the dynamic timeout strategy from the specification:
+Implements the dynamic timeout model from the architecture specification:
 
     timeout_seconds = estimated_seconds × multiplier
 
 Multiplier per task type:
-  TYPE_PING      → ×2  (network-bound, highly predictable)
-  TYPE_SCRAPING  → ×2  (native HTTP) or ×4 (WebView JS, unpredictable)
-  TYPE_MATH      → ×3  (CPU-bound, variable difficulty)
+  TYPE_PING          → ×2.0 (network-bound, highly predictable)
+  TYPE_SCRAPING      → ×2.0 (light HTTP) or ×4.0 (heavy JS execution)
+  TYPE_MATH          → ×3.0 (CPU-bound, variable complexity)
+  TYPE_ML_INFERENCE  → ×4.0 (memory and compute intensive)
+  TYPE_IMAGE_PROCESS → ×4.0 (bitmap memory and compression intensive)
+  TYPE_NETWORK_MAP   → ×2.0 (I/O bound socket operations)
 
-The calculated timeout doubles as the Redis watchdog TTL.  When the key
-expires, the TimeoutRequeueLoop detects the silent device failure and
-re-enqueues the task.
-
-Spec note: The default rule is ×2; ×4 is applied automatically when
-TYPE_SCRAPING tasks declare a render requirement (estimated_seconds > 30).
+The calculated timeout serves as the Redis watchdog TTL. Upon key expiry,
+the TimeoutRequeueLoop automatically flags the task and restores it to the queue.
 """
 
 from core.schemas import TaskType
 
-# Default multiplier (specification: Timeout = Temps estimé * 2)
 DEFAULT_MULTIPLIER: float = 2.0
 
-# Per-type overrides
 _MULTIPLIERS: dict[str, float] = {
-    TaskType.TYPE_PING:     2.0,
-    TaskType.TYPE_SCRAPING: 2.0,   # Elevated to 4.0 for heavy scrapes (see below)
-    TaskType.TYPE_MATH:     3.0,
+    TaskType.TYPE_PING:          2.0,
+    TaskType.TYPE_SCRAPING:      2.0,
+    TaskType.TYPE_MATH:          3.0,
+    TaskType.TYPE_ML_INFERENCE:  4.0,
+    TaskType.TYPE_IMAGE_PROCESS: 4.0,
+    TaskType.TYPE_NETWORK_MAP:   2.0,
 }
 
-MAX_TIMEOUT_SECONDS: int = 600   # 10 min absolute ceiling
-MIN_TIMEOUT_SECONDS: int = 20    # Never less than 20 s
+MAX_TIMEOUT_SECONDS: int = 600   # 10 min ceiling
+MIN_TIMEOUT_SECONDS: int = 20    # Minimum threshold
 
 
 def calculate_timeout(task_type: TaskType, estimated_seconds: int) -> int:
     """
-    Return the hard timeout (in seconds) for a given task.
-
-    Heavy scraping tasks (estimated > 30s) automatically receive the ×4
-    multiplier described in the specification.
+    Computes hard timeout in seconds for a designated micro-task.
 
     Args:
-        task_type:          The type of task being assigned.
-        estimated_seconds:  Server-side estimate of execution time.
+        task_type: Classification of computational workload.
+        estimated_seconds: Nominal duration estimated by orchestrator.
 
     Returns:
         Integer timeout clamped to [MIN_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS].
     """
     multiplier = _MULTIPLIERS.get(task_type, DEFAULT_MULTIPLIER)
 
-    # Escalate scraping multiplier for known-heavy tasks (×4 per spec)
+    # Scale scraping multiplier for heavy render operations
     if task_type == TaskType.TYPE_SCRAPING and estimated_seconds > 30:
         multiplier = 4.0
 

@@ -2,18 +2,13 @@ package com.novagrid.sdk
 
 import android.content.Context
 import android.os.Process
-import android.util.Base64
 import android.util.Log
-import android.webkit.*
 import androidx.work.*
 import kotlinx.coroutines.*
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
-import java.security.MessageDigest
-import kotlin.math.*
-import kotlin.random.Random
 
 private const val TAG = "NovaWorker"
 
@@ -22,63 +17,54 @@ private const val TAG = "NovaWorker"
  * ==========
  * WorkManager [CoroutineWorker] implementation for the NovaGrid SDK.
  *
- * Lifecycle
- * ─────────
- * 1. WorkManager schedules this worker with hardware constraints (Wi-Fi + charging).
- * 2. On execution, [HardwareGuard.canWork()] is re-validated as a final check.
- * 3. The worker calls the server to claim a task, executes it at background
- *    thread priority, and submits the result back.
- * 4. On failure / task unavailability, it returns [Result.retry()] so WorkManager
- *    reschedules automatically with exponential back-off.
- *
- * Thread safety
- * ─────────────
- * The worker runs in a background dispatcher.  CPU-intensive loops call
- * [Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)] to yield
- * to foreground processes and avoid thermal throttling.
+ * Operational Lifecycle:
+ * 1. WorkManager triggers execution when system constraints (Wi-Fi and power) are satisfied.
+ * 2. HardwareGuard verifies battery health, temperature, and charging parameters.
+ * 3. Worker claims next task from orchestrator (`GET /api/v1/workers/get-task`).
+ * 4. Task is executed strictly at background thread priority ([Process.THREAD_PRIORITY_BACKGROUND]).
+ * 5. Worker reports output back to orchestrator (`POST /api/v1/workers/submit-result`).
  */
 class NovaWorker(
     private val appContext: Context,
     params: WorkerParameters,
 ) : CoroutineWorker(appContext, params) {
 
-    private val guard      = HardwareGuard(appContext)
-    private val executor   = TaskExecutor(appContext)
-    private val serverUrl  = inputData.getString(KEY_SERVER_URL)
-        ?: BuildConfig.NOVAGRID_API_URL
+    private val guard     = HardwareGuard(appContext)
+    private val executor  = TaskExecutor(appContext)
+    private val serverUrl = inputData.getString(KEY_SERVER_URL)
+        ?: "http://10.0.2.2:8000"
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
-        Log.i(TAG, "NovaWorker started (attempt ${runAttemptCount + 1})")
+        Log.i(TAG, "NovaWorker activated (attempt ${runAttemptCount + 1})")
 
-        // ── Hardware re-check (belt-and-suspenders beyond WorkManager constraints)
-        val snapshot = guard.snapshot()
-        if (!snapshot.canWork) {
-            Log.w(TAG, "Hardware conditions not met: $snapshot — retrying later.")
+        // Pre-flight hardware check
+        if (!guard.isReadyForCompute()) {
+            Log.w(TAG, "Hardware prerequisites not satisfied — rescheduling compute job.")
             return@withContext Result.retry()
         }
 
-        // ── Pull a task from the server
+        // Pull task from backend
         val taskJson = try {
             requestTask()
         } catch (e: IOException) {
-            Log.e(TAG, "Network error while requesting task: ${e.message}")
+            Log.e(TAG, "Network error claiming task: ${e.message}")
             return@withContext Result.retry()
         }
 
         if (taskJson == null) {
-            Log.i(TAG, "No tasks available — will retry later.")
+            Log.i(TAG, "Queue currently empty — rescheduling next polling interval.")
             return@withContext Result.retry()
         }
 
-        // ── Execute the task at background priority
+        // Relegate thread priority to background to protect foreground responsiveness
         Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
 
-        val taskId   = taskJson.getString("task_id")
-        val taskType = taskJson.getString("task_type")
-        val payload  = taskJson.getJSONObject("payload")
+        val taskId    = taskJson.getString("task_id")
+        val taskType  = taskJson.getString("task_type")
+        val payload   = taskJson.getJSONObject("payload")
         val timeoutMs = taskJson.getLong("timeout_seconds") * 1000L
 
-        Log.i(TAG, "Executing task $taskId of type $taskType (timeout=${timeoutMs}ms)")
+        Log.i(TAG, "Starting task $taskId ($taskType) with deadline ${timeoutMs}ms")
 
         val startMs = System.currentTimeMillis()
 
@@ -87,14 +73,14 @@ class NovaWorker(
                 executor.execute(taskType = taskType, payload = payload)
             }
         } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Task $taskId timed out locally.")
+            Log.e(TAG, "Task $taskId exceeded dynamic timeout window.")
             submitResult(taskId, success = false, result = null,
-                errorMessage = "LOCAL_TIMEOUT", executionMs = timeoutMs)
+                errorMessage = "TASK_EXECUTION_TIMEOUT", executionMs = timeoutMs)
             return@withContext Result.failure()
         } catch (e: Exception) {
-            Log.e(TAG, "Task $taskId failed: ${e.message}")
+            Log.e(TAG, "Execution failed for task $taskId: ${e.message}")
             submitResult(taskId, success = false, result = null,
-                errorMessage = e.message ?: "UNKNOWN_ERROR",
+                errorMessage = e.message ?: "INTERNAL_COMPUTE_ERROR",
                 executionMs = System.currentTimeMillis() - startMs)
             return@withContext Result.failure()
         }
@@ -103,43 +89,46 @@ class NovaWorker(
         submitResult(taskId, success = true, result = resultJson,
             errorMessage = null, executionMs = executionMs)
 
-        Log.i(TAG, "Task $taskId completed in ${executionMs}ms.")
+        Log.i(TAG, "Task $taskId successfully completed in ${executionMs}ms.")
         Result.success()
     }
 
     // -----------------------------------------------------------------------
-    // Server communication
+    // Orchestrator HTTP Communication
     // -----------------------------------------------------------------------
 
     private fun requestTask(): JSONObject? {
-        val url = URL("$serverUrl/api/v1/tasks/request")
-        val body = JSONObject().apply {
-            put("device_id", getDeviceId())
-            put("sdk_version", BuildConfig.NOVAGRID_SDK_VERSION)
-            put("battery_level", guard.getBatteryLevel())
-            put("is_charging", guard.isCharging())
-            put("network_type", "WIFI")
-        }.toString()
+        val workerId = NovaGrid.workerId
+        val batteryIntent = appContext.registerReceiver(
+            null,
+            android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED)
+        )
+        val level = batteryIntent?.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = batteryIntent?.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1) ?: -1
+        val batteryPct = if (level >= 0 && scale > 0) (level * 100) / scale else 0
+        val status = batteryIntent?.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val isCharging = status == android.os.BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == android.os.BatteryManager.BATTERY_STATUS_FULL
+
+        val query = "worker_id=$workerId&battery_level=$batteryPct&is_charging=$isCharging"
+        val url = URL("$serverUrl/api/v1/workers/get-task?$query")
 
         val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            setRequestProperty("Content-Type", "application/json")
+            requestMethod = "GET"
             setRequestProperty("Accept", "application/json")
-            doOutput = true
             connectTimeout = 10_000
             readTimeout = 15_000
         }
 
         return try {
-            conn.outputStream.use { it.write(body.toByteArray()) }
             when (conn.responseCode) {
                 HttpURLConnection.HTTP_OK -> {
                     val response = conn.inputStream.bufferedReader().readText()
                     JSONObject(response)
                 }
-                204 -> null  // No tasks available
+                HttpURLConnection.HTTP_NO_CONTENT -> null
                 else -> {
-                    Log.w(TAG, "Server returned ${conn.responseCode} on task request.")
+                    Log.w(TAG, "Orchestrator returned response code ${conn.responseCode}")
                     null
                 }
             }
@@ -155,10 +144,10 @@ class NovaWorker(
         errorMessage: String?,
         executionMs: Long,
     ) {
-        val url = URL("$serverUrl/api/v1/tasks/submit")
+        val url = URL("$serverUrl/api/v1/workers/submit-result")
         val body = JSONObject().apply {
             put("task_id", taskId)
-            put("device_id", getDeviceId())
+            put("device_id", NovaGrid.workerId)
             put("success", success)
             put("result", result)
             put("error_message", errorMessage)
@@ -174,36 +163,27 @@ class NovaWorker(
                 readTimeout = 15_000
             }
             conn.outputStream.use { it.write(body.toByteArray()) }
-            conn.responseCode  // trigger the request
+            conn.responseCode
             conn.disconnect()
         } catch (e: IOException) {
             Log.e(TAG, "Failed to submit result for task $taskId: ${e.message}")
         }
     }
 
-    private fun getDeviceId(): String =
-        android.provider.Settings.Secure.getString(
-            appContext.contentResolver,
-            android.provider.Settings.Secure.ANDROID_ID,
-        ) ?: "unknown"
-
     // -----------------------------------------------------------------------
-    // Companion: WorkRequest factory
+    // WorkRequest Builder
     // -----------------------------------------------------------------------
 
     companion object {
         const val KEY_SERVER_URL = "server_url"
 
         /**
-         * Builds a [PeriodicWorkRequest] with hardware-enforced constraints:
-         *  • Requires Wi-Fi
-         *  • Requires device charging
-         * Runs every 15 minutes (WorkManager minimum interval).
+         * Builds periodic work request requiring unmetered Wi-Fi and power.
          */
         fun buildPeriodicRequest(serverUrl: String? = null): PeriodicWorkRequest {
             val constraints = Constraints.Builder()
-                .setRequiredNetworkType(NetworkType.UNMETERED) // Wi-Fi only
-                .setRequiresCharging(true)                     // Charging
+                .setRequiredNetworkType(NetworkType.UNMETERED)
+                .setRequiresCharging(true)
                 .build()
 
             val data = Data.Builder().apply {
@@ -221,7 +201,7 @@ class NovaWorker(
                     WorkRequest.MIN_BACKOFF_MILLIS,
                     java.util.concurrent.TimeUnit.MILLISECONDS,
                 )
-                .addTag("novagrid-worker")
+                .addTag("novagrid_compute_worker")
                 .build()
         }
     }

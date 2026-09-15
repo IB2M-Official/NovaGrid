@@ -1,71 +1,75 @@
-# 🌌 NovaGrid Compute : Spécification Technique et Système Distribué
+# 🌌 NovaGrid Compute
 
-> **Infrastructure de calcul décentralisée (DePIN) orchestrée sur une flotte de smartphones Android dormants.**
+> **High-Throughput Decentralized Physical Infrastructure Network (DePIN) for Opportunistic Mobile Edge Computing.**
 
-NovaGrid distribue des micro-tâches (Scraping, Inférence ML, Image Processing, Diagnostics Réseau et Mathématiques) à des appareils Android grand public. L'exécution repose sur le **consentement explicite (Opt-in)** en échange de fonctionnalités Premium, sans publicité et sans dégradation matérielle.
+NovaGrid orchestrates micro-computation workloads—including distributed web scraping, lightweight ML vector inference, perceptual image processing, network topology mapping, and cryptographic proofs—across a resilient fleet of dormant consumer Android smartphones.
+
+Workload execution is governed by an **explicit, user-consented opt-in model** in exchange for premium app tier access or complete ad elimination, operating strictly within non-degrading hardware boundaries.
 
 ---
 
-## 📐 1. Modèles Mathématiques et Dimensionnement Système
+## 📐 1. System Dimensioning & Mathematical Specifications
 
-### Formule dynamique de Timeout ($T_{\text{timeout}}$)
-Afin d'absorber la gigue réseau (*jitter*) et la variance des capacités de calcul des smartphones, chaque tâche assignée dispose d'une durée limite de vie :
+### Dynamic Timeout Formulation ($T_{\text{timeout}}$)
+To account for wireless network jitter, device heterogeneity, payload serialization overhead, and hardware clock drift, task deadlines are dynamically computed upon ingestion:
 
 $$T_{\text{timeout}} = \alpha \times T_{\text{est}} + \beta \times \frac{S_{\text{payload}}}{\text{BW}_{\text{min}}} + \Delta_{\text{clock}}$$
 
-Où :
-* $T_{\text{est}}$ : Temps nominal de calcul estimé par le Dispatcher.
-* $\alpha$ : Facteur multiplicateur de charge ($\alpha = 2,0$ pour `PING`, `MATH`, `NETWORK_MAP` ; $\alpha = 4,0$ pour `SCRAPING` et `ML_INFERENCE`).
-* $S_{\text{payload}}$ : Taille du payload JSON transmis en octets.
-* $\text{BW}_{\text{min}}$ : Bande passante montante/descendante minimale garantie, fixée à $250\text{ ko/s}$ ($256\,000\text{ octets/s}$).
-* $\beta$ : Marge de transport réseau ($\beta = 1,5$).
-* $\Delta_{\text{clock}}$ : Marge de dérive d'horloge matérielle ($\Delta_{\text{clock}} = 5\text{ s}$).
+Where:
+* $T_{\text{est}}$: Nominal execution duration estimated by the dispatcher.
+* $\alpha$: Task complexity scaling factor:
+  * $\alpha = 2.0$ for network-bound and predictable CPU workloads (`TYPE_PING`, `TYPE_MATH`, `TYPE_NETWORK_MAP`).
+  * $\alpha = 4.0$ for memory-intensive or nondeterministic runtimes (`TYPE_SCRAPING`, `TYPE_ML_INFERENCE`, `TYPE_IMAGE_PROCESS`).
+* $S_{\text{payload}}$: Encoded JSON payload transmission volume in bytes.
+* $\text{BW}_{\text{min}}$: Conservative minimum bandwidth floor ($250\text{ KB/s} = 256,000\text{ bytes/sec}$).
+* $\beta$: Transport safety coefficient ($\beta = 1.5$).
+* $\Delta_{\text{clock}}$: System clock skew tolerance window ($\Delta_{\text{clock}} = 5.0\text{ s}$).
 
-### Budget mémoire (OOM Guard)
-Pour prémunir le système contre les arrêts brutaux du système Android (*Low Memory Killer*), chaque worker s'assure que :
+### Memory Budgeting & Out-Of-Memory (OOM) Guard
+To prevent aggressive termination by Android's Low Memory Killer (LMK), each worker dynamically validates heap allocations prior to execution:
 
-$$M_{\text{alloc}} \le \min\left(0,15 \times M_{\text{avail}},\, 96\text{ Mo}\right)$$
+$$M_{\text{alloc}} \le \min\left(0.15 \times M_{\text{avail}},\, 96\text{ MB}\right)$$
 
-Toute allocation dynamique excédant cette borne déclenche une levée d'exception immédiate avec le code de sortie `TASK_MEMORY_OVERFLOW`.
+Any task exceeding this boundary is aborted immediately with an explicit `TASK_MEMORY_OVERFLOW` status before memory exhaustion occurs.
 
-### Budget thermique et énergétique
-* **Taux de décharge maximal :** $\le 0,5\%/\text{min}$ en mode non branché.
-* **Priorité de scheduling :** Tous les threads de travail sont obligatoirement assignés à `Process.THREAD_PRIORITY_BACKGROUND`.
+### Thermal & Power Boundaries
+* **Maximum Battery Discharge Rate:** $\le 0.5\%/\text{min}$ when operating on battery.
+* **Process Priority:** All compute threads are relegated to `android.os.Process.THREAD_PRIORITY_BACKGROUND`, preventing thermal throttling and keeping UI frame rendering at a constant 60/120 FPS.
 
-### Modèle de Consensus et Confiance (Trust Score)
-Pour les calculs critiques redondants ($k=3$) :
-* **Unanimité :** $\text{Hash}(R_1) == \text{Hash}(R_2) == \text{Hash}(R_3) \implies$ Validation immédiate.
-* **Résolution majoritaire :** Si dissensus ($R_1 = R_2 \ne R_3$), validation de $R_1$ et application d'une pénalité au worker $W_3$ :
-  $$\text{Score}_{n+1} = \max\left(0,\, \text{Score}_n - 0,25\right)$$
-* **Seuil de révocation :** Si $\text{Score} < 0,50$, le nœud est révoqué et banni du réseau.
+### Byzantine Fault Tolerance & Trust Scoring Engine
+For mission-critical tasks dispatched with triple redundancy ($k=3$):
+* **Unanimous Consensus:** $\text{Hash}(R_1) == \text{Hash}(R_2) == \text{Hash}(R_3) \implies$ Instant verification and payment release.
+* **Majority Resolution:** If a split occurs ($R_1 = R_2 \ne R_3$), $R_1$ is committed, and the divergent worker ($W_3$) incurs a trust score penalty:
+  $$\text{Score}_{n+1} = \max\left(0,\, \text{Score}_n - 0.25\right)$$
+* **Revocation Threshold:** Any worker dropping below $\text{Score} < 0.50$ is permanently blacklisted from receiving task distributions.
 
 ---
 
-## 🏛️ 2. Architecture Globale du Protocole
+## 🏛️ 2. Architectural Overview
 
 ```text
  ┌──────────────────────┐         HTTP POST /api/v1/tasks/submit (X-API-Key)
- │  Clients B2B Payants │ ────────────────────────────────────────────────────────┐
+ │     B2B Clients      │ ────────────────────────────────────────────────────────┐
  └──────────────────────┘                                                         │
                                                                                   ▼
 ┌──────────────────────────────────────────────────────────────────────────────────────────────┐
 │ FastAPI Orchestrator (Backend)                                                               │
 │                                                                                              │
-│   ┌─────────────────────┐      Push UUIDs (FIFO)       ┌────────────────────────────────┐    │
+│   ┌─────────────────────┐       Push UUIDs (FIFO)      ┌────────────────────────────────┐    │
 │   │ TrustEngine & Auth  │ ───────────────────────────> │ Redis Engine                   │    │
-│   └─────────────────────┘                              │ • File d'attente novagrid:queue│    │
-│              ▲                                         │ • Watchdog TTL de Timeout      │    │
-│              │ GET /workers/get-task                   │ • Métadonnées des Workers      │    │
+│   └─────────────────────┘                              │ • Queue (novagrid:queue)       │    │
+│              ▲                                         │ • Watchdog TTL Key Expirations │    │
+│              │ GET  /workers/get-task                  │ • Node Telemetry & Trust State │    │
 │              │ POST /workers/submit-result             └────────────────────────────────┘    │
 └──────────────┼──────────────────────────────────────────────────────────┼────────────────────┘
                │                                                          │
                ▼                                                          ▼
 ┌───────────────────────────────────────────────────────┐       ┌──────────────────┐
-│ SDK Android Client (:novagrid-sdk)                    │       │ PostgreSQL 16    │
-│                                                       │       │ (Persistance     │
-│   ┌─────────────────┐       ┌─────────────────────┐   │       │ long-terme des   │
-│   │  HardwareGuard  │ <───> │     NovaWorker      │ ──┼─────> │ batches et logs) │
-│   │  (Wi-Fi/Power)  │       │ (WorkManager Loop)  │   │       └──────────────────┘
+│ Android Client SDK (:novagrid-sdk)                    │       │ PostgreSQL 16    │
+│                                                       │       │ (Persistent      │
+│   ┌─────────────────┐       ┌─────────────────────┐   │       │ Batches, Results │
+│   │  HardwareGuard  │ <───> │     NovaWorker      │ ──┼─────> │ & Audit Logs)    │
+│   │ (Wi-Fi & Power) │       │ (WorkManager Loop)  │   │       └──────────────────┘
 │   └─────────────────┘       └─────────────────────┘   │
 │                                        │              │
 │                                        ▼              │
@@ -78,15 +82,45 @@ Pour les calculs critiques redondants ($k=3$) :
 
 ---
 
-## 📡 3. Spécification de l'API REST (Exemples de Payloads)
+## 📡 3. REST API Specification & Task Payloads
 
-### Ingestion d'une charge de travail (B2B)
-`POST /api/v1/tasks/submit`
+### B2B Workload Submission
+`POST /api/v1/tasks/submit`  
+Header: `X-API-Key: <YOUR_B2B_SECRET_KEY>`
+
 ```json
 {
   "client_id": "client_enterprise_99",
-  "workload_name": "Inférence & Analyse Distribuée",
+  "workload_name": "Edge Telemetry & Processing Batch",
   "items": [
+    {
+      "task_type": "TYPE_PING",
+      "payload": {
+        "target_url": "https://api.novagrid.network/health",
+        "repeat_count": 5
+      },
+      "estimated_seconds": 10,
+      "priority": 1
+    },
+    {
+      "task_type": "TYPE_SCRAPING",
+      "payload": {
+        "target_url": "https://news.ycombinator.com"
+      },
+      "estimated_seconds": 12,
+      "priority": 3
+    },
+    {
+      "task_type": "TYPE_MATH",
+      "payload": {
+        "algorithm": "SHA-256",
+        "input_data": "seed_block_98234",
+        "target_prefix": "00000",
+        "iterations": 5000000
+      },
+      "estimated_seconds": 45,
+      "priority": 5
+    },
     {
       "task_type": "TYPE_ML_INFERENCE",
       "payload": {
@@ -94,7 +128,7 @@ Pour les calculs critiques redondants ($k=3$) :
         "vector_b": [0.08, -0.41, 0.92, 0.29]
       },
       "estimated_seconds": 15,
-      "priority": 1
+      "priority": 2
     },
     {
       "task_type": "TYPE_IMAGE_PROCESS",
@@ -102,14 +136,23 @@ Pour les calculs critiques redondants ($k=3$) :
         "image_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
       },
       "estimated_seconds": 20,
-      "priority": 5
+      "priority": 4
+    },
+    {
+      "task_type": "TYPE_NETWORK_MAP",
+      "payload": {
+        "target_hosts": ["one.one.one.one", "dns.google", "8.8.8.8"]
+      },
+      "estimated_seconds": 10,
+      "priority": 2
     }
   ]
 }
 ```
 
-### Enregistrement d'un Worker
+### Worker Registration
 `POST /api/v1/workers/register`
+
 ```json
 {
   "hardware_uuid_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -119,33 +162,80 @@ Pour les calculs critiques redondants ($k=3$) :
 }
 ```
 
+### Task Status Ingestion
+`GET /api/v1/tasks/status/{task_id}`  
+Header: `X-API-Key: <YOUR_B2B_SECRET_KEY>`
+
 ---
 
-## 📦 4. Guide d'Intégration du SDK (En 3 Lignes)
+## 🚀 4. Quickstart (Backend Deployment)
 
-### Dans le `build.gradle` (Module) :
+Launch the complete orchestrator stack with Docker Compose:
+
+```bash
+# 1. Clone the repository
+git clone https://github.com/IB2M-Official/NovaGrid.git
+cd NovaGrid
+
+# 2. Spin up FastAPI, PostgreSQL 16, and Redis 7
+docker-compose up --build
+```
+
+Interactive OpenAPI documentation is exposed at: `http://localhost:8000/docs`
+
+---
+
+## 📱 5. Android SDK Integration Guide
+
+Integrate NovaGrid into your Android app in three straightforward steps:
+
+### Step 1: Add Repository & Dependency
+In your module-level `build.gradle` / `build.gradle.kts`:
+
 ```groovy
+repositories {
+    maven { url 'https://jitpack.io' }
+}
+
 dependencies {
-    implementation 'com.github.novagrid:novagrid-sdk:1.5.0'
+    implementation 'com.github.IB2M-Official:NovaGrid:1.5.0'
 }
 ```
 
-### Dans la classe `Application` ou `MainActivity` :
-```kotlin
-// 1. Initialiser le SDK
-NovaGrid.initialize(context = applicationContext, serverUrl = "https://api.novagrid.network", apiKey = "VOTRE_CLE_API")
+### Step 2: Initialize the SDK
+In your `Application` subclass or root `Activity`:
 
-// 2. Démarrer la boucle de calcul (s'exécute uniquement si Wi-Fi + (Charge OU Batterie >= 70%))
+```kotlin
+import com.novagrid.sdk.NovaGrid
+
+class MainApplication : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        
+        NovaGrid.initialize(
+            context = applicationContext,
+            serverUrl = "https://api.novagrid.network",
+            apiKey = "YOUR_SDK_DEV_KEY"
+        )
+    }
+}
+```
+
+### Step 3: Trigger Background Workload Loop
+```kotlin
+// Automatically executes ONLY when connected to Wi-Fi AND (charging OR battery >= 70%)
 NovaGrid.startCompute(context = applicationContext)
 ```
 
 ---
 
-## ⚖️ 5. Licence AGPL-3.0 et Modèle Commercial
+## ⚖️ 6. Legal & Dual-Licensing Framework
 
-Ce projet est distribué sous licence **GNU Affero General Public License v3.0 (AGPL-3.0)**.
+This project is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**.
 
-### Droits et Obligations :
-* **Droit de copie et modification :** Vous pouvez librement tester, compiler et héberger le code NovaGrid.
-* **Obligation de partage réciproque (Copyleft réseau) :** Toute entité qui modifie ou exploite ce logiciel en mode SaaS/Cloud à travers un réseau est **légalement tenue d'ouvrir l'intégralité du code source** de son service sous licence AGPL-3.0.
-* **Double licence (Dual-Licensing) :** Si votre entreprise ne souhaite pas ouvrir le code de son écosystème propriétaire, une **Licence Commerciale Privée** payante est disponible auprès de `licensing@novagrid.network`.
+### Open-Source Obligations (Network Copyleft):
+* You are free to inspect, modify, and host NovaGrid.
+* Under Section 13 of the AGPL-3.0, if you run a modified version of NovaGrid as a network service (SaaS, cloud platform, or API), you **must make the complete corresponding source code available** to all network users under the same AGPL-3.0 license.
+
+### Commercial Dual-License:
+Enterprises wishing to incorporate NovaGrid components into proprietary, closed-source SaaS offerings without triggering AGPL-3.0 copyleft obligations may acquire a **Commercial License**. Inquire at: `licensing@novagrid.network`.
